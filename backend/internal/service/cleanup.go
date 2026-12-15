@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"disk/internal/concurrency"
 	"disk/internal/model"
 	"disk/internal/storage"
 )
@@ -29,6 +30,16 @@ type OrphanCleanupService struct {
 	now        func() time.Time
 	runMu      sync.Mutex
 	scanCursor string
+	lock       *concurrency.DistributedLock
+	lockKey    string
+	lockTTL    time.Duration
+}
+
+func (s *OrphanCleanupService) WithDistributedLock(lock *concurrency.DistributedLock, key string, ttl time.Duration) *OrphanCleanupService {
+	s.lock = lock
+	s.lockKey = key
+	s.lockTTL = ttl
+	return s
 }
 
 func NewOrphanCleanupService(repository OrphanCleanupRepository, objects ObjectStorage, grace time.Duration, batch int) *OrphanCleanupService {
@@ -54,6 +65,21 @@ type OrphanCleanupResult struct {
 func (s *OrphanCleanupService) Run(ctx context.Context) (*OrphanCleanupResult, error) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
+	if s.lock != nil {
+		key := s.lockKey
+		if key == "" {
+			key = "disk:job:lock:orphan_sweep"
+		}
+		ttl := s.lockTTL
+		if ttl <= 0 {
+			ttl = 10 * time.Minute
+		}
+		token, acquired, err := s.lock.TryLock(ctx, key, ttl)
+		if err != nil || !acquired {
+			return &OrphanCleanupResult{}, err
+		}
+		defer func() { _ = s.lock.Unlock(context.WithoutCancel(ctx), key, token) }()
+	}
 	cutoff := s.now().Add(-s.grace)
 	result := &OrphanCleanupResult{}
 	attemptedKeys := make(map[string]struct{})

@@ -7,6 +7,7 @@
     "dev": "vite --host 0.0.0.0",
     "dev:api": "vite --host 0.0.0.0 --mode integration",
     "build": "tsc --noEmit && vite build",
+    "test:unit": "node --test tests/sha256-vectors.test.ts",
     "test:e2e": "playwright test",
     "preview": "vite preview --host 0.0.0.0"
   },
@@ -20,6 +21,7 @@
     "@traptitech/markdown-it-katex": "3.6.0",
     "codemirror": "^6.0.2",
     "dompurify": "^3.2.6",
+    "hash-wasm": "4.13.0",
     "highlight.js": "11.12.0",
     "katex": "0.16.47",
     "markdown-it": "^14.1.0",

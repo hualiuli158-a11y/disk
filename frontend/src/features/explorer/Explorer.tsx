@@ -24,9 +24,10 @@ interface Props {
   activeFileId: number | null;
   folders: Record<number, Folder>;
   files: Record<number, ContentItem[]>;
+  hasMoreFiles?: Record<number, boolean>;
   onOpenFile: (file: ContentItem) => void;
   onDownload: (file: ContentItem) => void;
-  onRenameFile: (file: ContentItem) => void;
+  onRenameFile: (file: ContentItem, name: string) => Promise<boolean>;
   onManage: () => void;
   loading: boolean;
   loadError: string | null;
@@ -59,28 +60,44 @@ export default function Explorer(props: Props) {
   } = props;
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [renamingId, setRenamingId] = useState<number | null>(null);
+  const [renamingFileId, setRenamingFileId] = useState<number | null>(null);
   const [dropTargetId, setDropTargetId] = useState<number | null>(null);
   const [filter, setFilter] = useState('');
 
   function renderFiles(folderId: number, depth: number): ReactNode {
-    return (props.files[folderId] || []).filter(file => !filter || file.name.toLocaleLowerCase().includes(filter.toLocaleLowerCase())).map(file => <div key={`file-${file.id}`}
-      role="treeitem" tabIndex={0} aria-label={file.name} aria-selected={activeFileId === file.id}
-      className={`tree-row file-row ${activeFileId === file.id ? 'selected' : ''}`}
-      style={{ paddingLeft: 37 + depth * 16 }} title={file.name}
-      onClick={() => props.onOpenFile(file)} onKeyDown={event => {
-        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); props.onOpenFile(file); }
-      }} draggable={!busy} onDragStart={event => writeFileDragPayload(event.dataTransfer, [file])} onDragEnd={clearFileDragPayload}
-      onContextMenu={event => {
-        event.preventDefault(); event.stopPropagation();
-        setMenu({ position: { x: event.clientX, y: event.clientY }, items: [
-          { label: '打开预览', icon: 'eye', action: () => props.onOpenFile(file) },
-          { label: '下载', icon: 'download', action: () => props.onDownload(file) },
-          { kind: 'separator' },
-          { label: '重命名', icon: 'edit', action: () => props.onRenameFile(file) },
-          { label: '移动', icon: 'move', action: () => onRequestMove([file]) },
-          { label: '移到回收站', icon: 'trash', danger: true, action: () => onRemoveItems([file]) },
-        ] });
-      }}><FileGlyph item={file} size={15} /><span className="truncate">{file.name}</span></div>);
+    const visibleFiles = (props.files[folderId] || []).filter(file => !filter || file.name.toLocaleLowerCase().includes(filter.toLocaleLowerCase()));
+    const showMoreHint = !filter && !!props.hasMoreFiles?.[folderId];
+    return <>
+      {visibleFiles.map(file => {
+        const isRenamingFile = renamingFileId === file.id;
+        return <div key={`file-${file.id}`}
+          role="treeitem" tabIndex={0} aria-label={file.name} aria-selected={activeFileId === file.id}
+          className={`tree-row file-row ${activeFileId === file.id ? 'selected' : ''}`}
+          style={{ paddingLeft: 37 + depth * 16 }} title={file.name}
+          onClick={() => { if (!isRenamingFile) props.onOpenFile(file); }} onKeyDown={event => {
+            if (isRenamingFile || event.target !== event.currentTarget) return;
+            if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); props.onOpenFile(file); }
+          }} draggable={!isRenamingFile && !busy} onDragStart={event => writeFileDragPayload(event.dataTransfer, [file])} onDragEnd={clearFileDragPayload}
+          onContextMenu={event => {
+            event.preventDefault(); event.stopPropagation();
+            setMenu({ position: { x: event.clientX, y: event.clientY }, items: [
+              { label: '打开预览', icon: 'eye', action: () => props.onOpenFile(file) },
+              { label: '下载', icon: 'download', action: () => props.onDownload(file) },
+              { kind: 'separator' },
+              { label: '重命名', icon: 'edit', action: () => setRenamingFileId(file.id) },
+              { label: '移动', icon: 'move', action: () => onRequestMove([file]) },
+              { label: '移到回收站', icon: 'trash', danger: true, action: () => onRemoveItems([file]) },
+            ] });
+          }}><FileGlyph item={file} size={15} />
+          {isRenamingFile ? <InlineNameInput className="tree-inline-name" initialValue={file.name} selectStem onCommit={async name => {
+            const accepted = await props.onRenameFile(file, name);
+            if (accepted) setRenamingFileId(null);
+            return accepted;
+          }} onCancel={() => setRenamingFileId(null)} /> : <span className="truncate">{file.name}</span>}
+        </div>;
+      })}
+      {showMoreHint && <button type="button" className="tree-row file-row" style={{ paddingLeft: 37 + depth * 16, opacity: 0.72 }} onClick={() => onSelectFolder(folderId)}><Icon name="folder" size={14} /><span className="truncate">更多内容请在列表中查看…</span></button>}
+    </>;
   }
 
   useEffect(() => {

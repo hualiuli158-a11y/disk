@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"disk/internal/cache"
 	"disk/internal/model"
 
 	"gorm.io/gorm"
@@ -23,7 +24,13 @@ var (
 
 // FoldersRepository 负责文件夹数据的持久化操作。
 type FoldersRepository struct {
-	db *gorm.DB
+	db        *gorm.DB
+	rootCache *cache.RootFolderCache
+}
+
+func (r *FoldersRepository) WithRootCache(rootCache *cache.RootFolderCache) *FoldersRepository {
+	r.rootCache = rootCache
+	return r
 }
 
 // NewFoldersRepository 使用指定数据库连接创建文件夹仓储。
@@ -83,14 +90,34 @@ func (r *FoldersRepository) CreateChildFolder(ctx context.Context, userID uint64
 // ListRootChildren 查询用户根目录及其直接子目录，不递归加载更深层级。
 func (r *FoldersRepository) ListRootChildren(ctx context.Context, userID uint64) (*model.Folder, error) {
 	var root model.Folder
-	err := r.db.WithContext(ctx).
-		Where("user_id = ? AND parent_id IS NULL", userID).
-		First(&root).Error
-	switch {
-	case errors.Is(err, gorm.ErrRecordNotFound):
-		return nil, ErrRootFolderNotFound
-	case err != nil:
-		return nil, fmt.Errorf("find root folder: %w", err)
+	if r.rootCache != nil {
+		info, err := r.rootCache.GetOrLoadInfo(ctx, userID, func(loadCtx context.Context) (*cache.RootFolderInfo, error) {
+			var dbRoot model.Folder
+			err := r.db.WithContext(loadCtx).
+				Where("user_id = ? AND parent_id IS NULL", userID).
+				First(&dbRoot).Error
+			switch {
+			case errors.Is(err, gorm.ErrRecordNotFound):
+				return nil, ErrRootFolderNotFound
+			case err != nil:
+				return nil, fmt.Errorf("find root folder: %w", err)
+			}
+			return &cache.RootFolderInfo{ID: dbRoot.ID, Name: dbRoot.Name, CreatedAt: dbRoot.CreatedAt}, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		root = model.Folder{ID: info.ID, UserID: userID, Name: info.Name, CreatedAt: info.CreatedAt}
+	} else {
+		err := r.db.WithContext(ctx).
+			Where("user_id = ? AND parent_id IS NULL", userID).
+			First(&root).Error
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			return nil, ErrRootFolderNotFound
+		case err != nil:
+			return nil, fmt.Errorf("find root folder: %w", err)
+		}
 	}
 
 	children := make([]model.Folder, 0)

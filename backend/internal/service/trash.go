@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"disk/internal/concurrency"
 	"disk/internal/model"
 	"disk/internal/repository"
 )
@@ -22,12 +23,24 @@ type TrashRepository interface {
 }
 
 type TrashService struct {
-	trash   TrashRepository
-	objects ObjectStorage
+	trash       TrashRepository
+	objects     ObjectStorage
+	asyncOutbox bool
+	lock        *concurrency.DistributedLock
 }
 
 func NewTrashService(trash TrashRepository, objects ObjectStorage) *TrashService {
 	return &TrashService{trash: trash, objects: objects}
+}
+
+func (s *TrashService) WithAsyncOutbox(enabled bool) *TrashService {
+	s.asyncOutbox = enabled
+	return s
+}
+
+func (s *TrashService) WithDistributedLock(lock *concurrency.DistributedLock) *TrashService {
+	s.lock = lock
+	return s
 }
 
 type TrashItem struct {
@@ -137,9 +150,11 @@ func (s *TrashService) permanentlyDeleteTrash(
 		// 用户请求可能在数据库提交后断开；此时仍应尝试删除物理对象。
 		deleteCtx = context.WithoutCancel(ctx)
 	}
-	for _, key := range keys {
-		if err := s.objects.Delete(deleteCtx, key); err != nil {
-			output.CleanupFailures++
+	if !s.asyncOutbox {
+		for _, key := range keys {
+			if err := s.objects.Delete(deleteCtx, key); err != nil {
+				output.CleanupFailures++
+			}
 		}
 	}
 	return output, nil
@@ -153,6 +168,13 @@ type PurgeExpiredTrashResult struct {
 }
 
 func (s *TrashService) PurgeExpiredTrash(ctx context.Context, now time.Time, limit int) (*PurgeExpiredTrashResult, error) {
+	if s.lock != nil {
+		token, acquired, err := s.lock.TryLock(ctx, "disk:job:lock:trash_expiration", 5*time.Minute)
+		if err != nil || !acquired {
+			return &PurgeExpiredTrashResult{}, err
+		}
+		defer func() { _ = s.lock.Unlock(context.WithoutCancel(ctx), "disk:job:lock:trash_expiration", token) }()
+	}
 	entries, err := s.trash.ListExpiredTrashEntries(ctx, now, limit)
 	if err != nil {
 		return nil, err

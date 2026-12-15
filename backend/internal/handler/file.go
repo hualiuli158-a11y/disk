@@ -3,6 +3,7 @@ package handler
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"context"
 	"errors"
 	"io"
 	"mime"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"disk/internal/concurrency"
+	"disk/internal/observability"
 	"disk/internal/service"
 	"disk/pkg/app"
 	"disk/pkg/errcode"
@@ -23,9 +26,15 @@ import (
 type UploadFileHandler struct {
 	files           *service.UploadFileService
 	quota           *service.QuotaService
+	quotaGuard      *concurrency.QuotaGuard
 	maxUploadBytes  int64
 	maxRequestBytes int64
 	baselogger      *logger.Logger
+}
+
+func (h *UploadFileHandler) WithQuotaGuard(guard *concurrency.QuotaGuard) *UploadFileHandler {
+	h.quotaGuard = guard
+	return h
 }
 
 func NewUploadFileHandler(files *service.UploadFileService, quota *service.QuotaService, upload setting.UploadConfig, baselogger *logger.Logger) *UploadFileHandler {
@@ -86,6 +95,8 @@ func (h *UploadFileHandler) UploadFile(c *gin.Context) {
 	// 不调用 ParseMultipartForm/FormFile，因此不会向系统 multipart 临时目录落盘。
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, h.maxRequestBytes)
 
+	quotaReserved := false
+	uploadCommitted := false
 	if hasDeclaredSize && h.quota != nil {
 		quota, quotaErr := h.quota.GetQuota(c.Request.Context(), userID)
 		switch {
@@ -96,11 +107,25 @@ func (h *UploadFileHandler) UploadFile(c *gin.Context) {
 			h.baselogger.WithContext(c.Request.Context()).Errorf("preflight upload quota failed: %v", quotaErr)
 			app.NewResponse(c).ToErrorResponse(errcode.ErrUploadFileFailed)
 			return
+		case h.quotaGuard != nil && declaredSize > 0:
+			allowed, reserved, _ := h.quotaGuard.Reserve(c.Request.Context(), userID, declaredSize, quota.Limit, func(context.Context) (int64, error) {
+				return quota.Used, nil
+			})
+			if !allowed {
+				app.NewResponse(c).ToErrorResponse(errcode.ErrQuotaExceeded)
+				return
+			}
+			quotaReserved = reserved
 		case declaredSize > quota.Remaining:
 			app.NewResponse(c).ToErrorResponse(errcode.ErrQuotaExceeded)
 			return
 		}
 	}
+	defer func() {
+		if quotaReserved && !uploadCommitted && h.quotaGuard != nil {
+			_ = h.quotaGuard.Rollback(context.WithoutCancel(c.Request.Context()), userID, declaredSize)
+		}
+	}()
 
 	reader, err := c.Request.MultipartReader()
 	if err != nil {
@@ -147,6 +172,7 @@ func (h *UploadFileHandler) UploadFile(c *gin.Context) {
 				DeclaredSize: declaredSize, HasDeclaredSize: hasDeclaredSize,
 			})
 			if uploadErr == nil {
+				uploadCommitted = true
 				_ = part.Close()
 			}
 			h.writeUploadResult(c, result, uploadErr)
@@ -331,7 +357,7 @@ func (h *DownloadFileHandler) DownloadFile(c *gin.Context) {
 		return
 	}
 
-	result, err := h.files.DownloadFile(c.Request.Context(), userID, fileID)
+	meta, err := h.files.GetDownloadMeta(c.Request.Context(), userID, fileID)
 	switch {
 	case errors.Is(err, service.ErrFolderUserNotFound):
 		app.NewResponse(c).ToErrorResponse(errcode.AuthenticationRequired)
@@ -340,33 +366,49 @@ func (h *DownloadFileHandler) DownloadFile(c *gin.Context) {
 		app.NewResponse(c).ToErrorResponse(errcode.ErrFileNotFound)
 		return
 	case err != nil:
-		h.baselogger.WithContext(c.Request.Context()).Errorf("download file failed: %v", err)
+		h.baselogger.WithContext(c.Request.Context()).Errorf("download file meta failed: %v", err)
+		app.NewResponse(c).ToErrorResponse(errcode.ErrDownloadFileFailed)
+		return
+	}
+
+	if meta.SHA256 != "" {
+		etag := strconv.Quote(meta.SHA256)
+		c.Header("ETag", etag)
+		c.Header("X-File-SHA256", meta.SHA256)
+		if !meta.UpdatedAt.IsZero() {
+			c.Header("Last-Modified", meta.UpdatedAt.UTC().Format(http.TimeFormat))
+		}
+		c.Header("Cache-Control", "private, no-cache")
+		if strings.TrimSpace(c.GetHeader("If-None-Match")) == etag {
+			observability.Default().RecordDownloadNotModified()
+			c.Status(http.StatusNotModified)
+			return
+		}
+	} else {
+		c.Header("Cache-Control", "no-store")
+	}
+
+	content, err := h.files.OpenDownloadStream(c.Request.Context(), meta)
+	if err != nil {
+		h.baselogger.WithContext(c.Request.Context()).Errorf("open download stream failed: %v", err)
 		app.NewResponse(c).ToErrorResponse(errcode.ErrDownloadFileFailed)
 		return
 	}
 	defer func() {
-		if err := result.Content.Close(); err != nil {
+		if err := content.Close(); err != nil {
 			h.baselogger.WithContext(c.Request.Context()).Errorf("close downloaded file failed: %v", err)
 		}
 	}()
 
-	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": result.Name})
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": meta.Name})
 	if disposition == "" {
 		disposition = "attachment"
 	}
 	c.Header("Content-Disposition", disposition)
-	c.Header("Content-Type", "application/octet-stream")
-	c.Header("Content-Length", strconv.FormatInt(result.Size, 10))
-	if result.SHA256 != "" {
-		c.Header("ETag", strconv.Quote(result.SHA256))
-		c.Header("X-File-SHA256", result.SHA256)
-	}
-	if !result.UpdatedAt.IsZero() {
-		c.Header("Last-Modified", result.UpdatedAt.UTC().Format(http.TimeFormat))
-	}
-	c.Header("Cache-Control", "no-store")
+	c.Header("Content-Type", resolveDownloadContentType(meta.Name))
+	c.Header("Content-Length", strconv.FormatInt(meta.Size, 10))
 	c.Status(http.StatusOK)
-	if _, err := io.Copy(c.Writer, result.Content); err != nil {
+	if _, err := io.Copy(c.Writer, content); err != nil {
 		// 响应头可能已经发送，此时不能再改写为 JSON 错误响应。
 		h.baselogger.WithContext(c.Request.Context()).Errorf("stream downloaded file failed: %v", err)
 	}
@@ -716,4 +758,25 @@ func (h *MoveFileHandler) MoveFile(c *gin.Context) {
 	}
 
 	app.NewResponse(c).ToResponse(MoveFileResponse{ID: result.ID, FolderID: result.FolderID})
+}
+
+func resolveDownloadContentType(fileName string) string {
+	lower := strings.ToLower(strings.TrimSpace(fileName))
+	switch {
+	case strings.HasSuffix(lower, ".md"), strings.HasSuffix(lower, ".markdown"):
+		return "text/markdown; charset=utf-8"
+	case strings.HasSuffix(lower, ".csv"):
+		return "text/csv; charset=utf-8"
+	case strings.HasSuffix(lower, ".json"):
+		return "application/json; charset=utf-8"
+	case strings.HasSuffix(lower, ".svg"):
+		return "image/svg+xml"
+	case strings.HasSuffix(lower, ".txt"), strings.HasSuffix(lower, ".log"),
+		strings.HasSuffix(lower, ".yml"), strings.HasSuffix(lower, ".yaml"),
+		strings.HasSuffix(lower, ".xml"), strings.HasSuffix(lower, ".html"),
+		strings.HasSuffix(lower, ".css"):
+		return "text/plain; charset=utf-8"
+	default:
+		return "application/octet-stream"
+	}
 }

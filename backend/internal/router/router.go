@@ -1,6 +1,7 @@
 package router
 
 import (
+	"disk/internal/concurrency"
 	"disk/internal/handler"
 	"disk/internal/middleware"
 	"disk/pkg/app"
@@ -8,6 +9,8 @@ import (
 	"disk/pkg/setting"
 
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/redis/go-redis/v9"
 	swaggerFiles "github.com/swaggo/files"
 	ginSwagger "github.com/swaggo/gin-swagger"
 )
@@ -34,7 +37,11 @@ type Handlers struct {
 	RenameFile        *handler.RenameFileHandler
 	MoveFile          *handler.MoveFileHandler
 	Search            *handler.SearchHandler
-	Trash             *handler.TrashHandler
+	Trash                  *handler.TrashHandler
+	InstantUpload          *handler.InstantUploadHandler
+	UploadConcurrencyGuard *concurrency.UploadConcurrencyGuard
+	MetricsEnabled         bool
+	RedisClient            redis.UniversalClient
 }
 
 func NewRouter(baseLogger *logger.Logger, jwtService *app.JWTService, handlers Handlers, abuse setting.AbuseProtectionConfig, upload setting.UploadConfig, security setting.SecurityConfig) (*gin.Engine, error) {
@@ -42,12 +49,22 @@ func NewRouter(baseLogger *logger.Logger, jwtService *app.JWTService, handlers H
 	if err := r.SetTrustedProxies(abuse.TrustedProxies); err != nil {
 		return nil, err
 	}
-	r.Use(gin.Recovery(), gin.Logger(), middleware.RequireHTTPS(security.RequireHTTPS), middleware.CORS(security.CORSAllowedOrigins))
-	authLimiter := middleware.NewRateLimiter(abuse.AuthPerMinute, abuse.AuthBurst)
-	uploadIPLimiter := middleware.NewRateLimiter(abuse.UploadPerMinute, abuse.UploadBurst)
-	uploadUserLimiter := middleware.NewRateLimiter(abuse.UploadPerMinute, abuse.UploadBurst)
-	searchIPLimiter := middleware.NewRateLimiter(abuse.SearchPerMinute, abuse.SearchBurst)
-	searchUserLimiter := middleware.NewRateLimiter(abuse.SearchPerMinute, abuse.SearchBurst)
+	r.Use(gin.Recovery(), middleware.RequestTrace(), gin.Logger(), middleware.RequireHTTPS(security.RequireHTTPS), middleware.CORS(security.CORSAllowedOrigins))
+	if handlers.MetricsEnabled {
+		r.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	}
+	makeLimiter := func(perMin, burst int) middleware.RateLimitChecker {
+		local := middleware.NewRateLimiter(perMin, burst)
+		if handlers.RedisClient != nil {
+			return concurrency.NewRedisTokenBucketLimiter(handlers.RedisClient, perMin, burst, local)
+		}
+		return local
+	}
+	authLimiter := makeLimiter(abuse.AuthPerMinute, abuse.AuthBurst)
+	uploadIPLimiter := makeLimiter(abuse.UploadPerMinute, abuse.UploadBurst)
+	uploadUserLimiter := makeLimiter(abuse.UploadPerMinute, abuse.UploadBurst)
+	searchIPLimiter := makeLimiter(abuse.SearchPerMinute, abuse.SearchBurst)
+	searchUserLimiter := makeLimiter(abuse.SearchPerMinute, abuse.SearchBurst)
 
 	if security.SwaggerEnabled {
 		swaggerHandler := ginSwagger.WrapHandler(swaggerFiles.Handler)
@@ -82,10 +99,13 @@ func NewRouter(baseLogger *logger.Logger, jwtService *app.JWTService, handlers H
 		authorized.POST("/files",
 			middleware.RateLimit(uploadIPLimiter, middleware.ByClientIP("upload")),
 			middleware.RateLimit(uploadUserLimiter, middleware.ByUserID("upload")),
-			middleware.ConcurrentUploadsPerUser(upload.ConcurrentPerUser),
+			middleware.DistributedConcurrentUploads(handlers.UploadConcurrencyGuard, upload.ConcurrentPerUser),
 			middleware.MaxBodyBytes(upload.MaxFileBytes, upload.MaxRequestBytes()),
 			handlers.UploadFile.UploadFile,
 		)
+		if handlers.InstantUpload != nil {
+			authorized.POST("/files/instant", handlers.InstantUpload.InstantUpload)
+		}
 		authorized.GET("/folders/:id/files", handlers.ListFiles.ListFiles)
 		authorized.GET("/files/:id/download", handlers.DownloadFile.DownloadFile)
 		authorized.PUT("/files/:id/content", handlers.UpdateFileContent.UpdateFileContent)

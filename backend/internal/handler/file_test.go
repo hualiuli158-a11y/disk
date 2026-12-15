@@ -717,7 +717,7 @@ func TestDownloadFileHandler(t *testing.T) {
 			if response.Body.String() != "hello" {
 				t.Fatalf("download body = %q, want hello", response.Body.String())
 			}
-			if response.Header().Get("Content-Type") != "application/octet-stream" || response.Header().Get("Content-Length") != "5" {
+			if response.Header().Get("Content-Type") != "text/plain; charset=utf-8" || response.Header().Get("Content-Length") != "5" {
 				t.Fatalf("unexpected download headers: %+v", response.Header())
 			}
 			if !strings.Contains(response.Header().Get("Content-Disposition"), "photo.txt") {
@@ -1091,5 +1091,37 @@ func TestMoveFileHandler(t *testing.T) {
 				t.Fatalf("unexpected repository input: user=%d file=%d folder=%d", repo.receivedUserID, repo.receivedFileID, repo.receivedFolderID)
 			}
 		})
+	}
+}
+
+func TestDownloadFileHandler_ETagNotModified(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	sha := strings.Repeat("b", 64)
+	repo := &handlerDownloadFileRepository{
+		file: &model.File{
+			ID: 2, UserID: 42, Name: "note.md", UpdatedAt: time.Now().UTC(),
+			PhysicalFile: model.PhysicalFile{ID: 7, Size: 5, SHA256: sha, StorageKey: "objects/bb/value"},
+		},
+	}
+	objects := &handlerObjectStorage{}
+	dlService := service.NewDownloadFileService(repo, objects)
+	h := NewDownloadFileHandler(dlService, logger.NewLogger(io.Discard))
+
+	engine := gin.New()
+	engine.GET("/api/files/:id/download", func(c *gin.Context) {
+		c.Set("user_id", uint64(42))
+		h.DownloadFile(c)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/files/2/download", nil)
+	req.Header.Set("If-None-Match", `"`+sha+`"`)
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified, got %d", rec.Code)
+	}
+	if objects.openedKey != "" {
+		t.Fatalf("expected zero storage reads on 304, but opened %q", objects.openedKey)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"disk/internal/database"
 	"disk/internal/model"
 
 	"gorm.io/gorm"
@@ -47,7 +48,8 @@ func (r *FilesRepository) CreateUploadedFile(
 	var physical model.PhysicalFile
 	physicalCreated := false
 
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := database.WithDeadlockRetry(ctx, database.DefaultDeadlockMaxAttempts, func() error {
+		return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var user model.User
 		//1.用户是否存在
 		err := tx.
@@ -129,6 +131,7 @@ func (r *FilesRepository) CreateUploadedFile(
 		}
 
 		return nil
+		})
 	})
 	if err != nil {
 		return nil, nil, false, err
@@ -154,7 +157,8 @@ func (r *FilesRepository) ReplaceFileContent(
 	var physical model.PhysicalFile
 	physicalCreated := false
 
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := database.WithDeadlockRetry(ctx, database.DefaultDeadlockMaxAttempts, func() error {
+		return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var user model.User
 		err := tx.
 			Clauses(clause.Locking{Strength: "UPDATE"}).
@@ -255,6 +259,7 @@ func (r *FilesRepository) ReplaceFileContent(
 		logical.PhysicalFile = physical
 		logical.UpdatedAt = updatedAt
 		return nil
+		})
 	})
 	if err != nil {
 		return nil, nil, false, err
@@ -332,7 +337,8 @@ func (r *FilesRepository) FindFileVersionForDownload(ctx context.Context, userID
 func (r *FilesRepository) RestoreFileVersion(ctx context.Context, userID uint64, fileID uint64, versionID uint64, expectedSHA256 string) (*model.File, *model.FileVersion, error) {
 	var logical model.File
 	var restored model.FileVersion
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := database.WithDeadlockRetry(ctx, database.DefaultDeadlockMaxAttempts, func() error {
+		return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var user model.User
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "used_quota", "quota_limit").Where("id = ?", userID).First(&user).Error
 		switch {
@@ -409,6 +415,7 @@ func (r *FilesRepository) RestoreFileVersion(ctx context.Context, userID uint64,
 		logical.PhysicalFile = target.PhysicalFile
 		logical.UpdatedAt = updatedAt
 		return nil
+		})
 	})
 	if err != nil {
 		return nil, nil, err

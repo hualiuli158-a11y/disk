@@ -15,8 +15,13 @@ import (
 	"syscall"
 	"time"
 
+	"disk/internal/cache"
+	"disk/internal/concurrency"
 	"disk/internal/database"
 	"disk/internal/handler"
+	"disk/internal/mq"
+	"disk/internal/observability"
+	"disk/internal/outbox"
 	"disk/internal/middleware"
 	"disk/internal/repository"
 	"disk/internal/router"
@@ -28,6 +33,7 @@ import (
 	"disk/pkg/setting"
 
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 )
 
 // App 保存应用运行所需的资源，并负责它们的生命周期。
@@ -40,6 +46,8 @@ type App struct {
 	cleanupStop   sync.Once
 	cleanupErr    error
 	storageCloser io.Closer
+	redisCloser   io.Closer
+	rabbitCloser  io.Closer
 	logger        *logger.Logger
 }
 
@@ -81,6 +89,46 @@ func New() (*App, error) {
 	searchRepository := repository.NewSearchRepository(db)
 	cleanupRepository := repository.NewCleanupRepository(db)
 	trashRepository := repository.NewTrashRepository(db)
+	outboxRepository := repository.NewOutboxRepository(db)
+
+	metrics := observability.Default()
+	var redisClient *redis.Client
+	if config.Redis.Addr != "" {
+		redisClient = redis.NewClient(&redis.Options{
+			Addr:     config.Redis.Addr,
+			Password: config.Redis.Password,
+			DB:       config.Redis.DB,
+		})
+		pingCtx, cancelPing := context.WithTimeout(context.Background(), 2*time.Second)
+		if pingErr := redisClient.Ping(pingCtx).Err(); pingErr != nil {
+			baseLogger.Errorf("redis %s unavailable at startup, degrading to local guards: %v", config.Redis.Addr, pingErr)
+			_ = redisClient.Close()
+			redisClient = nil
+		} else {
+			baseLogger.Infof("redis connected: %s (db=%d)", config.Redis.Addr, config.Redis.DB)
+		}
+		cancelPing()
+	}
+	var distributedLock *concurrency.DistributedLock
+	var uploadConcurrencyGuard *concurrency.UploadConcurrencyGuard
+	var quotaGuard *concurrency.QuotaGuard
+	if redisClient != nil {
+		distributedLock = concurrency.NewDistributedLock(redisClient)
+		uploadConcurrencyGuard = concurrency.NewUploadConcurrencyGuard(redisClient, config.Upload.ConcurrentPerUser, config.Upload.ConcurrentGlobal)
+		quotaGuard = concurrency.NewQuotaGuard(redisClient)
+	}
+	metaCache := cache.NewFileMetadataCache(redisClient, metrics)
+
+	var rabbitClient *mq.RabbitClient
+	if config.RabbitMQ.URL != "" {
+		rc, mqErr := mq.NewRabbitClient(config.RabbitMQ.URL, redisClient, metrics)
+		if mqErr != nil {
+			baseLogger.Errorf("rabbitmq unavailable at startup, outbox relay will delete directly: %v", mqErr)
+		} else {
+			rabbitClient = rc
+			baseLogger.Info("rabbitmq connected for async storage cleanup")
+		}
+	}
 	objectStorage, storageCloser, err := newObjectStorage(config.Storage)
 	if err != nil {
 		return nil, fmt.Errorf("create object storage: %w", err)
@@ -90,7 +138,13 @@ func New() (*App, error) {
 	}
 	baseLogger.Infof("object storage backend ready: %s", config.Storage.Backend)
 	var storageUnavailable atomic.Bool
-	loginAttempts := middleware.NewLoginAttemptGuard(config.Abuse.LoginFailureLimit, config.Abuse.LoginBlockDuration)
+	localLoginAttempts := middleware.NewLoginAttemptGuard(config.Abuse.LoginFailureLimit, config.Abuse.LoginBlockDuration)
+	var loginAttempts handler.LoginAttemptProtector = localLoginAttempts
+	if redisClient != nil {
+		loginAttempts = concurrency.NewRedisLoginAttemptGuard(redisClient, config.Abuse.LoginFailureLimit, config.Abuse.LoginBlockDuration, localLoginAttempts)
+	}
+	rootFolderCache := cache.NewRootFolderCache(redisClient)
+	foldersRepository.WithRootCache(rootFolderCache)
 
 	jwtService := app.NewJWTService(config.Jwt)
 	loginService := service.NewLoginService(userRepository, jwtService)
@@ -104,22 +158,23 @@ func New() (*App, error) {
 	deleteFolderService := service.NewDeleteFolderService(trashRepository)
 	moveFolderService := service.NewMoveFolderService(foldersRepository)
 	folderContentsService := service.NewFolderContentsService(foldersRepository)
-	uploadFileService := service.NewUploadFileService(filesRepository, objectStorage, config.Upload.MaxFileBytes)
+	uploadFileService := service.NewUploadFileService(filesRepository, objectStorage, config.Upload.MaxFileBytes).WithGovernance(quotaGuard, outboxRepository, metrics)
+	instantUploadService := service.NewInstantUploadService(filesRepository, objectStorage, redisClient, quotaGuard, metrics)
 	listFilesService := service.NewListFilesService(filesRepository)
-	downloadFileService := service.NewDownloadFileService(filesRepository, objectStorage)
-	updateFileContentService := service.NewUpdateFileContentService(filesRepository, objectStorage, service.DefaultMaxEditableTextSize)
-	fileVersionService := service.NewFileVersionService(filesRepository, objectStorage)
-	deleteFileService := service.NewDeleteFileService(trashRepository)
-	renameFileService := service.NewRenameFileService(filesRepository)
-	moveFileService := service.NewMoveFileService(filesRepository)
+	downloadFileService := service.NewDownloadFileService(filesRepository, objectStorage).WithCache(metaCache)
+	updateFileContentService := service.NewUpdateFileContentService(filesRepository, objectStorage, service.DefaultMaxEditableTextSize).WithCache(metaCache)
+	fileVersionService := service.NewFileVersionService(filesRepository, objectStorage).WithCache(metaCache)
+	deleteFileService := service.NewDeleteFileService(trashRepository).WithCache(metaCache)
+	renameFileService := service.NewRenameFileService(filesRepository).WithCache(metaCache)
+	moveFileService := service.NewMoveFileService(filesRepository).WithCache(metaCache)
 	searchService := service.NewSearchService(searchRepository)
-	trashService := service.NewTrashService(trashRepository, objectStorage)
+	trashService := service.NewTrashService(trashRepository, objectStorage).WithAsyncOutbox(rabbitClient != nil).WithDistributedLock(distributedLock)
 	orphanCleanupService := service.NewOrphanCleanupService(
 		cleanupRepository,
 		objectStorage,
 		config.Storage.OrphanGrace,
 		config.Storage.CleanupBatch,
-	)
+	).WithDistributedLock(distributedLock, "disk:job:lock:orphan_sweep", 10*time.Minute)
 
 	handlers := router.Handlers{
 		Login:             handler.NewLoginHandler(loginService, baseLogger, loginAttempts),
@@ -133,7 +188,7 @@ func New() (*App, error) {
 		Delete:            handler.NewDeleteFolderHandler(deleteFolderService, baseLogger),
 		Move:              handler.NewMoveFolderHandler(moveFolderService, baseLogger),
 		Contents:          handler.NewFolderContentsHandler(folderContentsService, baseLogger),
-		UploadFile:        handler.NewUploadFileHandler(uploadFileService, quotaService, config.Upload, baseLogger),
+		UploadFile:        handler.NewUploadFileHandler(uploadFileService, quotaService, config.Upload, baseLogger).WithQuotaGuard(quotaGuard),
 		ListFiles:         handler.NewListFilesHandler(listFilesService, baseLogger),
 		DownloadFile:      handler.NewDownloadFileHandler(downloadFileService, baseLogger),
 		UpdateFileContent: handler.NewUpdateFileContentHandler(updateFileContentService, baseLogger),
@@ -142,7 +197,11 @@ func New() (*App, error) {
 		RenameFile:        handler.NewRenameFileHandler(renameFileService, baseLogger),
 		MoveFile:          handler.NewMoveFileHandler(moveFileService, baseLogger),
 		Search:            handler.NewSearchHandler(searchService, baseLogger),
-		Trash:             handler.NewTrashHandler(trashService, baseLogger),
+		Trash:                  handler.NewTrashHandler(trashService, baseLogger),
+		InstantUpload:          handler.NewInstantUploadHandler(instantUploadService, baseLogger),
+		UploadConcurrencyGuard: uploadConcurrencyGuard,
+		MetricsEnabled:         config.Observability.MetricsEnabled,
+		RedisClient:            redisClient,
 	}
 	httpRouter, err := router.NewRouter(baseLogger, jwtService, handlers, config.Abuse, config.Upload, config.Security)
 	if err != nil {
@@ -177,6 +236,48 @@ func New() (*App, error) {
 
 	cleanupCtx, cleanupCancel := context.WithCancel(context.Background())
 	cleanupDone := make(chan struct{})
+	var cleanupPublisher outbox.CleanupPublisher
+	if rabbitClient != nil {
+		cleanupPublisher = rabbitClient
+		go func() {
+			if err := rabbitClient.RunConsumer(cleanupCtx, objectStorage.Delete); err != nil && cleanupCtx.Err() == nil {
+				baseLogger.Errorf("rabbitmq cleanup consumer exited: %v", err)
+			}
+		}()
+		go func() {
+			ticker := time.NewTicker(config.RabbitMQ.DLQReplayInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-cleanupCtx.Done():
+					return
+				case <-ticker.C:
+					if replayed, err := rabbitClient.ReplayDLQ(cleanupCtx, 50); err != nil && cleanupCtx.Err() == nil {
+						baseLogger.Errorf("dlq replay failed: %v", err)
+					} else if replayed > 0 {
+						baseLogger.Infof("dlq replayed %d storage cleanup messages", replayed)
+					}
+				}
+			}
+		}()
+	}
+	outboxRelay := outbox.NewRelay(outboxRepository, cleanupPublisher, objectStorage, 100)
+	go func() {
+		ticker := time.NewTicker(config.RabbitMQ.OutboxRelayInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-cleanupCtx.Done():
+				return
+			case <-ticker.C:
+				if sent, failed, err := outboxRelay.RelayOnce(cleanupCtx); err != nil && cleanupCtx.Err() == nil {
+					baseLogger.Errorf("outbox relay failed: %v", err)
+				} else if sent > 0 || failed > 0 {
+					baseLogger.WithFields(logger.Fields{"sent": sent, "failed": failed}).Info("outbox relay cycle completed")
+				}
+			}
+		}
+	}()
 	go runOrphanCleanupWorker(
 		cleanupCtx,
 		orphanCleanupService,
@@ -195,6 +296,8 @@ func New() (*App, error) {
 		cleanupCancel: cleanupCancel,
 		cleanupDone:   cleanupDone,
 		storageCloser: storageCloser,
+		redisCloser:   redisClient,
+		rabbitCloser:  rabbitClient,
 		logger:        baseLogger,
 	}, nil
 }
@@ -300,6 +403,14 @@ func (a *App) Close() error {
 		// 清理仍在使用共享资源时不要再等待或并发关闭它们；进程会带错退出。
 		return cleanupErr
 	}
+	var rabbitErr error
+	if a.rabbitCloser != nil {
+		rabbitErr = a.rabbitCloser.Close()
+	}
+	var redisErr error
+	if a.redisCloser != nil {
+		redisErr = a.redisCloser.Close()
+	}
 	var storageErr error
 	if a.storageCloser != nil {
 		storageErr = a.storageCloser.Close()
@@ -308,7 +419,7 @@ func (a *App) Close() error {
 	if a.sqlDB != nil {
 		databaseErr = a.sqlDB.Close()
 	}
-	return errors.Join(cleanupErr, storageErr, databaseErr)
+	return errors.Join(cleanupErr, rabbitErr, redisErr, storageErr, databaseErr)
 }
 
 func (a *App) stopCleanup() error {

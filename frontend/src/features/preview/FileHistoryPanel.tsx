@@ -3,7 +3,7 @@ import { userErrorMessage } from '../../services/userMessages';
 import type { ContentItem, FileVersion } from '../../services/api';
 import { api } from '../../services/api';
 import Icon from '../../components/Icon';
-import { formatSize } from '../files/fileUtils';
+import { formatSize, parseServerDate } from '../files/fileUtils';
 
 const SOURCE_LABELS: Record<FileVersion['source'], string> = {
   upload: '初始上传',
@@ -12,8 +12,8 @@ const SOURCE_LABELS: Record<FileVersion['source'], string> = {
 };
 
 function formatVersionTime(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.valueOf()) ? '时间未知' : date.toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+  const date = parseServerDate(value);
+  return !date ? '时间未知' : date.toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 }
 
 export default function FileHistoryPanel({ file, onClose, onRestore }: {

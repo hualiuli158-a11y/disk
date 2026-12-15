@@ -17,6 +17,8 @@ export type Preview =
   | { fileId: number; status: 'unavailable'; descriptor: FileDescriptor; reason: PreviewUnavailableReason; message: string };
 
 const MB = 1024 * 1024;
+export const MAX_EDITABLE_TEXT_BYTES = 2 * MB;
+export const MAX_UPLOAD_FILE_BYTES = 100 * MB;
 
 const EXT_TO_KIND: Record<string, FileKind> = {
   md: 'markdown', markdown: 'markdown',
@@ -134,16 +136,27 @@ export function formatSize(size?: number | null): string {
   return `${(size / 1024 ** 3).toFixed(1)} GB`;
 }
 
+const ISO_NO_OFFSET_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+
+export function parseServerDate(value?: string | null): Date | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const normalized = ISO_NO_OFFSET_RE.test(trimmed)
+    ? `${trimmed.replace(' ', 'T')}Z`
+    : trimmed;
+  const date = new Date(normalized);
+  return Number.isNaN(date.valueOf()) ? null : date;
+}
+
 export function formatDate(value?: string): string {
-  if (!value) return '—';
-  const date = new Date(value);
-  return Number.isNaN(date.valueOf()) ? '—' : date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  const date = parseServerDate(value);
+  return !date ? '—' : date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 }
 
 export function formatTrashExpiry(value?: string): string {
-  if (!value) return '到期时间未知';
-  const expiresAt = new Date(value);
-  if (Number.isNaN(expiresAt.valueOf())) return '到期时间未知';
+  const expiresAt = parseServerDate(value);
+  if (!expiresAt) return '到期时间未知';
   const remaining = expiresAt.getTime() - Date.now();
   if (remaining <= 0) return '即将清理';
   const hours = Math.ceil(remaining / (60 * 60 * 1000));

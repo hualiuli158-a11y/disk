@@ -25,13 +25,16 @@ func LoadEnvironment() error {
 }
 
 type Config struct {
-	Server   HttpConfig
-	Database DatabaseConfig
-	Jwt      JwtConfig
-	Storage  StorageConfig
-	Abuse    AbuseProtectionConfig
-	Upload   UploadConfig
-	Security SecurityConfig
+	Server        HttpConfig
+	Database      DatabaseConfig
+	Jwt           JwtConfig
+	Storage       StorageConfig
+	Abuse         AbuseProtectionConfig
+	Upload        UploadConfig
+	Security      SecurityConfig
+	Redis         RedisConfig
+	RabbitMQ      RabbitMQConfig
+	Observability ObservabilityConfig
 }
 
 func LoadConfig() (*Config, error) {
@@ -145,6 +148,32 @@ func LoadConfig() (*Config, error) {
 		return nil, err
 	}
 	config.Upload.ConcurrentPerUser, err = optionalPositiveInt("UPLOAD_CONCURRENT_PER_USER", 2)
+	if err != nil {
+		return nil, err
+	}
+	config.Upload.ConcurrentGlobal, err = optionalPositiveInt("UPLOAD_CONCURRENT_GLOBAL", 16)
+	if err != nil {
+		return nil, err
+	}
+	config.Redis.Addr = strings.TrimSpace(os.Getenv("REDIS_ADDR"))
+	config.Redis.Password = os.Getenv("REDIS_PASSWORD")
+	if rawDB := strings.TrimSpace(os.Getenv("REDIS_DB")); rawDB != "" {
+		parsedDB, parseErr := strconv.Atoi(rawDB)
+		if parseErr != nil || parsedDB < 0 {
+			return nil, fmt.Errorf("REDIS_DB must be a non-negative integer")
+		}
+		config.Redis.DB = parsedDB
+	}
+	config.RabbitMQ.URL = strings.TrimSpace(os.Getenv("RABBITMQ_URL"))
+	config.RabbitMQ.OutboxRelayInterval, err = optionalPositiveDuration("OUTBOX_RELAY_INTERVAL", 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	config.RabbitMQ.DLQReplayInterval, err = optionalPositiveDuration("DLQ_REPLAY_INTERVAL", 2*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	config.Observability.MetricsEnabled, err = optionalBool("METRICS_ENABLED", true)
 	if err != nil {
 		return nil, err
 	}
@@ -335,6 +364,23 @@ type UploadConfig struct {
 	MaxFileBytes           int64
 	MultipartOverheadBytes int64
 	ConcurrentPerUser      int
+	ConcurrentGlobal       int
+}
+
+type RedisConfig struct {
+	Addr     string
+	Password string
+	DB       int
+}
+
+type RabbitMQConfig struct {
+	URL                 string
+	OutboxRelayInterval time.Duration
+	DLQReplayInterval   time.Duration
+}
+
+type ObservabilityConfig struct {
+	MetricsEnabled bool
 }
 
 func (c UploadConfig) MaxRequestBytes() int64 {

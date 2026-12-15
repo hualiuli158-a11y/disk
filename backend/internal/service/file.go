@@ -15,6 +15,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"disk/internal/cache"
+	"disk/internal/concurrency"
+	"disk/internal/observability"
 	"disk/internal/repository"
 	"disk/internal/storage"
 )
@@ -39,10 +42,17 @@ var (
 	ErrUploadSizeMismatch   = errors.New("上传内容大小与声明不一致")
 )
 
+type StorageCleanupOutboxWriter interface {
+	WriteStorageCleanupEvent(ctx context.Context, storageKey, reason string) error
+}
+
 type UploadFileService struct {
 	files         UploadFileRepository
 	objects       ObjectStorage
 	maxUploadSize int64
+	quotaGuard    *concurrency.QuotaGuard
+	outboxWriter  StorageCleanupOutboxWriter
+	metrics       *observability.DiskMetrics
 }
 
 func NewUploadFileService(files UploadFileRepository, objects ObjectStorage, maxUploadSize int64) *UploadFileService {
@@ -50,6 +60,23 @@ func NewUploadFileService(files UploadFileRepository, objects ObjectStorage, max
 		maxUploadSize = DefaultMaxUploadSize
 	}
 	return &UploadFileService{files: files, objects: objects, maxUploadSize: maxUploadSize}
+}
+
+func (s *UploadFileService) WithGovernance(
+	quotaGuard *concurrency.QuotaGuard,
+	outboxWriter StorageCleanupOutboxWriter,
+	metrics *observability.DiskMetrics,
+) *UploadFileService {
+	s.quotaGuard = quotaGuard
+	s.outboxWriter = outboxWriter
+	s.metrics = metrics
+	return s
+}
+
+func (s *UploadFileService) compensateStorageDelete(ctx context.Context, storageKey, reason string) {
+	if err := s.objects.Delete(context.WithoutCancel(ctx), storageKey); err != nil && s.outboxWriter != nil {
+		_ = s.outboxWriter.WriteStorageCleanupEvent(context.WithoutCancel(ctx), storageKey, reason)
+	}
 }
 
 type UploadFileInput struct {
@@ -93,19 +120,25 @@ func (s *UploadFileService) UploadFile(ctx context.Context, input UploadFileInpu
 	hasher := sha256.New()
 	limited := &io.LimitedReader{R: input.Content, N: s.maxUploadSize + 1}
 	counter := &countingHashReader{reader: limited, hasher: hasher}
+	putStart := time.Now()
 	if err := s.objects.Save(ctx, storageKey, counter); err != nil {
+		s.metrics.ObserveStoragePut(time.Since(putStart))
+		s.metrics.RecordUpload(false, false)
 		var maxBytesError *http.MaxBytesError
 		if errors.Is(err, storage.ErrTooLarge) || errors.As(err, &maxBytesError) {
 			return nil, ErrFileTooLarge
 		}
 		return nil, fmt.Errorf("save upload object: %w", err)
 	}
+	s.metrics.ObserveStoragePut(time.Since(putStart))
 	if counter.size > s.maxUploadSize {
-		_ = s.objects.Delete(context.WithoutCancel(ctx), storageKey)
+		s.compensateStorageDelete(ctx, storageKey, "upload_too_large")
+		s.metrics.RecordUpload(false, false)
 		return nil, ErrFileTooLarge
 	}
 	if input.HasDeclaredSize && counter.size != input.DeclaredSize {
-		_ = s.objects.Delete(context.WithoutCancel(ctx), storageKey)
+		s.compensateStorageDelete(ctx, storageKey, "upload_size_mismatch")
+		s.metrics.RecordUpload(false, false)
 		return nil, ErrUploadSizeMismatch
 	}
 
@@ -120,7 +153,8 @@ func (s *UploadFileService) UploadFile(ctx context.Context, input UploadFileInpu
 		storageKey,
 	)
 	if err != nil {
-		_ = s.objects.Delete(context.WithoutCancel(ctx), storageKey)
+		s.compensateStorageDelete(ctx, storageKey, "upload_commit_failed")
+		s.metrics.RecordUpload(false, false)
 		switch {
 		case errors.Is(err, repository.ErrUserNotFound):
 			return nil, ErrFolderUserNotFound
@@ -135,9 +169,13 @@ func (s *UploadFileService) UploadFile(ctx context.Context, input UploadFileInpu
 		}
 	}
 	if !physicalCreated {
-		// 数据库复用了已有物理文件，候选对象已无引用；清理失败不应把已提交的上传报告为失败。
-		_ = s.objects.Delete(context.WithoutCancel(ctx), storageKey)
+		// 数据库复用了已有物理文件，候选对象已无引用；同步清理失败时写入 Outbox 异步兜底。
+		s.compensateStorageDelete(ctx, storageKey, "upload_dedup_duplicate")
 	}
+	if s.quotaGuard != nil {
+		_ = s.quotaGuard.Evict(ctx, input.UserID)
+	}
+	s.metrics.RecordUpload(true, false)
 
 	return &UploadFileOutput{
 		ID:        logical.ID,
@@ -153,6 +191,12 @@ type UpdateFileContentService struct {
 	files       UpdateFileContentRepository
 	objects     ObjectStorage
 	maxTextSize int64
+	metaCache   *cache.FileMetadataCache
+}
+
+func (s *UpdateFileContentService) WithCache(metaCache *cache.FileMetadataCache) *UpdateFileContentService {
+	s.metaCache = metaCache
+	return s
 }
 
 func NewUpdateFileContentService(files UpdateFileContentRepository, objects ObjectStorage, maxTextSize int64) *UpdateFileContentService {
@@ -250,6 +294,7 @@ func (s *UpdateFileContentService) UpdateFileContent(ctx context.Context, input 
 		_ = s.objects.Delete(context.WithoutCancel(ctx), storageKey)
 	}
 
+	s.metaCache.Evict(ctx, logical.ID)
 	return &UpdateFileContentOutput{
 		ID:        logical.ID,
 		Name:      logical.Name,
@@ -357,12 +402,18 @@ func (s *ListFilesService) ListFiles(ctx context.Context, userID uint64, folderI
 }
 
 type DownloadFileService struct {
-	files   DownloadFileRepository
-	objects ObjectStorage
+	files     DownloadFileRepository
+	objects   ObjectStorage
+	metaCache *cache.FileMetadataCache
 }
 
 func NewDownloadFileService(files DownloadFileRepository, objects ObjectStorage) *DownloadFileService {
 	return &DownloadFileService{files: files, objects: objects}
+}
+
+func (s *DownloadFileService) WithCache(metaCache *cache.FileMetadataCache) *DownloadFileService {
+	s.metaCache = metaCache
+	return s
 }
 
 type DownloadFileOutput struct {
@@ -373,42 +424,83 @@ type DownloadFileOutput struct {
 	Content   io.ReadCloser
 }
 
-func (s *DownloadFileService) DownloadFile(ctx context.Context, userID uint64, fileID uint64) (*DownloadFileOutput, error) {
+// GetDownloadMeta 先走 L1/L2 二级缓存获取下载元数据，便于在打开对象流之前完成 ETag 304 协商。
+func (s *DownloadFileService) GetDownloadMeta(ctx context.Context, userID uint64, fileID uint64) (*cache.FileDownloadMeta, error) {
 	if userID == 0 {
 		return nil, ErrFolderUserNotFound
 	}
 	if fileID == 0 {
 		return nil, ErrFileNotFound
 	}
-
-	file, err := s.files.FindFileForDownload(ctx, userID, fileID)
-	switch {
-	case errors.Is(err, repository.ErrFileNotFound):
-		return nil, ErrFileNotFound
-	case err != nil:
+	meta, err := s.metaCache.GetOrLoad(ctx, fileID, func(loadCtx context.Context) (*cache.FileDownloadMeta, error) {
+		file, err := s.files.FindFileForDownload(loadCtx, userID, fileID)
+		switch {
+		case errors.Is(err, repository.ErrFileNotFound):
+			return nil, ErrFileNotFound
+		case err != nil:
+			return nil, err
+		}
+		if file == nil || file.PhysicalFile.StorageKey == "" {
+			return nil, ErrFileNotFound
+		}
+		return &cache.FileDownloadMeta{
+			FileID:     file.ID,
+			UserID:     userID,
+			FolderID:   file.FolderID,
+			Name:       file.Name,
+			Size:       file.PhysicalFile.Size,
+			SHA256:     file.PhysicalFile.SHA256,
+			StorageKey: file.PhysicalFile.StorageKey,
+			UpdatedAt:  file.UpdatedAt,
+		}, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	if file == nil || file.PhysicalFile.StorageKey == "" {
+	if meta == nil || meta.UserID != userID {
 		return nil, ErrFileNotFound
 	}
+	return meta, nil
+}
 
-	content, err := s.objects.Open(ctx, file.PhysicalFile.StorageKey)
-	if err != nil {
-		return nil, fmt.Errorf("open physical file %d: %w", file.PhysicalFileID, err)
+func (s *DownloadFileService) OpenDownloadStream(ctx context.Context, meta *cache.FileDownloadMeta) (io.ReadCloser, error) {
+	if meta == nil || meta.StorageKey == "" {
+		return nil, ErrFileNotFound
 	}
+	content, err := s.objects.Open(ctx, meta.StorageKey)
+	if err != nil {
+		return nil, fmt.Errorf("open physical object %s: %w", meta.StorageKey, err)
+	}
+	return content, nil
+}
 
+func (s *DownloadFileService) DownloadFile(ctx context.Context, userID uint64, fileID uint64) (*DownloadFileOutput, error) {
+	meta, err := s.GetDownloadMeta(ctx, userID, fileID)
+	if err != nil {
+		return nil, err
+	}
+	content, err := s.OpenDownloadStream(ctx, meta)
+	if err != nil {
+		return nil, err
+	}
 	return &DownloadFileOutput{
-		Name:      file.Name,
-		Size:      file.PhysicalFile.Size,
-		SHA256:    file.PhysicalFile.SHA256,
-		UpdatedAt: file.UpdatedAt,
+		Name:      meta.Name,
+		Size:      meta.Size,
+		SHA256:    meta.SHA256,
+		UpdatedAt: meta.UpdatedAt,
 		Content:   content,
 	}, nil
 }
 
 type DeleteFileService struct {
-	files DeleteFileRepository
-	now   func() time.Time
+	files     DeleteFileRepository
+	now       func() time.Time
+	metaCache *cache.FileMetadataCache
+}
+
+func (s *DeleteFileService) WithCache(metaCache *cache.FileMetadataCache) *DeleteFileService {
+	s.metaCache = metaCache
+	return s
 }
 
 func NewDeleteFileService(files DeleteFileRepository) *DeleteFileService {
@@ -433,12 +525,19 @@ func (s *DeleteFileService) DeleteFile(ctx context.Context, userID uint64, fileI
 	case err != nil:
 		return err
 	default:
+		s.metaCache.Evict(ctx, fileID)
 		return nil
 	}
 }
 
 type RenameFileService struct {
-	files RenameFileRepository
+	files     RenameFileRepository
+	metaCache *cache.FileMetadataCache
+}
+
+func (s *RenameFileService) WithCache(metaCache *cache.FileMetadataCache) *RenameFileService {
+	s.metaCache = metaCache
+	return s
 }
 
 func NewRenameFileService(files RenameFileRepository) *RenameFileService {
@@ -478,11 +577,18 @@ func (s *RenameFileService) RenameFile(ctx context.Context, input RenameFileInpu
 		return nil, err
 	}
 
+	s.metaCache.Evict(ctx, input.FileID)
 	return &RenameFileOutput{ID: input.FileID, Name: name}, nil
 }
 
 type MoveFileService struct {
-	files MoveFileRepository
+	files     MoveFileRepository
+	metaCache *cache.FileMetadataCache
+}
+
+func (s *MoveFileService) WithCache(metaCache *cache.FileMetadataCache) *MoveFileService {
+	s.metaCache = metaCache
+	return s
 }
 
 func NewMoveFileService(files MoveFileRepository) *MoveFileService {
@@ -525,6 +631,7 @@ func (s *MoveFileService) MoveFile(ctx context.Context, input MoveFileInput) (*M
 		return nil, err
 	}
 
+	s.metaCache.Evict(ctx, input.FileID)
 	return &MoveFileOutput{ID: input.FileID, FolderID: input.FolderID}, nil
 }
 

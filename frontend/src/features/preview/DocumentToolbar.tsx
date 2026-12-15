@@ -12,10 +12,11 @@ const SAVE_LABELS: Record<MarkdownDraft['state'], string> = {
   error: '保存失败',
 };
 
-export default function DocumentToolbar({ file, draft, mode, onToggleMode, onReload, onDownload, onHistory, onFind }: {
+export default function DocumentToolbar({ file, draft, mode, readOnlyHint, onToggleMode, onReload, onDownload, onHistory, onFind }: {
   file: ContentItem;
   draft?: MarkdownDraft;
   mode?: 'edit' | 'preview';
+  readOnlyHint?: string;
   onToggleMode: () => void;
   onReload: () => void;
   onDownload: () => void;
@@ -23,7 +24,7 @@ export default function DocumentToolbar({ file, draft, mode, onToggleMode, onRel
   onFind?: () => void;
 }) {
   return <div className="document-toolbar">
-    <div className="document-meta"><FileGlyph item={file} /><span>{file.name}</span>{draft && <span className={`save-state ${draft.state}`} role="status">{SAVE_LABELS[draft.state]}</span>}</div>
+    <div className="document-meta"><FileGlyph item={file} /><span>{file.name}</span>{draft ? <span className={`save-state ${draft.state}`} role="status">{SAVE_LABELS[draft.state]}</span> : readOnlyHint ? <span className="save-state clean" role="status">{readOnlyHint}</span> : null}</div>
     <div className="document-actions">
       {onFind && <Button icon="search" label="在文档中查找" onClick={onFind} />}
       {draft && <button type="button" className="save-button" onClick={onToggleMode}><Icon name={mode === 'preview' ? 'edit' : 'eye'} size={16} />{mode === 'preview' ? '编辑' : '预览'}</button>}

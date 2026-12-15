@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { ContentItem } from '../../services/api';
-import { describeFile } from '../files/fileUtils';
+import { describeFile, MAX_EDITABLE_TEXT_BYTES } from '../files/fileUtils';
 import type { Preview } from '../files/fileUtils';
 import DocumentToolbar from './DocumentToolbar';
 import MarkdownWorkspace from './MarkdownWorkspace';
@@ -42,7 +42,10 @@ export default function DocumentPreview({ file, preview, draft, mediaNavigation,
   const fileStrategy = preview?.fileId === file.id ? preview.descriptor.preview : describeFile(file.name).preview;
   // Keep the same editor mounted when a successful save refreshes file metadata.
   const descriptor = preview?.fileId === file.id ? preview.descriptor : describeFile(file.name);
-  const editableText = fileStrategy === 'markdown' || descriptor.kind === 'text';
+  const effectiveBytes = (preview?.fileId === file.id && preview.status === 'ready' ? preview.size : undefined) ?? file.size ?? 0;
+  const isTextLike = fileStrategy === 'markdown' || descriptor.kind === 'text';
+  const overEditLimit = isTextLike && effectiveBytes > MAX_EDITABLE_TEXT_BYTES;
+  const editableText = isTextLike && !overEditLimit;
   const markdownReady = editableText && draft?.fileId === file.id;
   const mediaKind = fileStrategy === 'image' || fileStrategy === 'video' ? fileStrategy : null;
 
@@ -53,7 +56,7 @@ export default function DocumentPreview({ file, preview, draft, mediaNavigation,
   }, [mediaKind]);
 
   return <div className="document-page">
-    <DocumentToolbar file={file} draft={markdownReady ? draft : undefined} mode={markdownMode} onToggleMode={toggleMarkdownMode} onReload={onReload} onDownload={() => onDownload(file)} onHistory={() => setHistoryOpen(true)} onFind={markdownReady ? () => setFindRequest(current => ({ fileId: file.id, sequence: current.sequence + 1 })) : undefined} />
+    <DocumentToolbar file={file} draft={markdownReady ? draft : undefined} readOnlyHint={overEditLimit ? '超过 2 MB（只读预览）' : undefined} mode={markdownMode} onToggleMode={toggleMarkdownMode} onReload={onReload} onDownload={() => onDownload(file)} onHistory={() => setHistoryOpen(true)} onFind={markdownReady ? () => setFindRequest(current => ({ fileId: file.id, sequence: current.sequence + 1 })) : undefined} />
     {draft?.state === 'conflict' && <div className="editor-notice conflict"><div><strong>远端文件已发生变化</strong><span>{draft.error || '当前草稿没有被覆盖。请先复制草稿，或放弃草稿并重新加载。'}</span></div><div><button type="button" onClick={() => void navigator.clipboard.writeText(draft.content)}>复制草稿</button><button type="button" className="danger" onClick={onDiscardDraftAndReload}>放弃草稿并重新加载</button></div></div>}
     {draft?.state === 'error' && <div className="editor-notice error"><div><strong>保存失败</strong><span>{draft.error || '请检查网络后重试。'}</span></div><button type="button" onClick={() => onSave()}>重试</button></div>}
     {markdownReady

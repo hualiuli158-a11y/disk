@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"disk/internal/cache"
 	"disk/internal/repository"
 )
 
@@ -22,8 +23,14 @@ type FileVersionItem struct {
 }
 
 type FileVersionService struct {
-	files   FileVersionRepository
-	objects ObjectStorage
+	files     FileVersionRepository
+	objects   ObjectStorage
+	metaCache *cache.FileMetadataCache
+}
+
+func (s *FileVersionService) WithCache(metaCache *cache.FileMetadataCache) *FileVersionService {
+	s.metaCache = metaCache
+	return s
 }
 
 func NewFileVersionService(files FileVersionRepository, objects ObjectStorage) *FileVersionService {
@@ -119,6 +126,7 @@ func (s *FileVersionService) RestoreFileVersion(ctx context.Context, userID uint
 	if file == nil || version == nil {
 		return nil, ErrFileVersionNotFound
 	}
+	s.metaCache.Evict(ctx, file.ID)
 	return &UpdateFileContentOutput{
 		ID: file.ID, Name: file.Name, Size: file.PhysicalFile.Size,
 		SHA256: file.PhysicalFile.SHA256, UpdatedAt: file.UpdatedAt,

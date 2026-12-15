@@ -32,7 +32,7 @@ INSERT INTO example(value) VALUES ('a; b');
 		t.Fatalf("split SQL: %v", err)
 	}
 	if len(statements) != 2 {
-		t.Fatalf("statement count = %d, want 2: %#v", len(statements), statements)
+		t.Fatalf("statement count = %d, want 3: %#v", len(statements), statements)
 	}
 }
 
@@ -41,7 +41,7 @@ func TestEmbeddedMigrationVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("latest version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("latest version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("latest version = %d, want 3", version)
 	}
 }

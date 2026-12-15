@@ -92,7 +92,11 @@ func ByUserID(scope string) RateLimitKey {
 	}
 }
 
-func RateLimit(limiter *RateLimiter, key RateLimitKey) gin.HandlerFunc {
+type RateLimitChecker interface {
+	Allow(key string) (bool, time.Duration)
+}
+
+func RateLimit(limiter RateLimitChecker, key RateLimitKey) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		limitKey, ok := key(c)
 		if !ok {

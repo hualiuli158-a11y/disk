@@ -448,6 +448,9 @@ func permanentlyDeleteFiles(tx *gorm.DB, userID uint64, files []model.File) ([]s
 		if err := tx.Delete(&physical).Error; err != nil {
 			return nil, err
 		}
+		if err := WriteStorageCleanupEventTx(tx, physical.StorageKey, "trash_permanent_delete", time.Now()); err != nil {
+			return nil, fmt.Errorf("write outbox cleanup event for %s: %w", physical.StorageKey, err)
+		}
 		keys = append(keys, physical.StorageKey)
 	}
 	return keys, nil

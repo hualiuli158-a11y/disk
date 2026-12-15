@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent as ReactDragEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
-import { api, ApiError, getToken, isOfflinePreview, setToken } from '../services/api';
+import { api, ApiError, getToken, isOfflinePreview, setToken, TOKEN_KEY } from '../services/api';
 import type { ContentItem, ContentSortField, Folder, Page, Profile, Quota, SearchKind, SortOrder, TrashItem } from '../services/api';
 import Button from '../components/Button';
 import Empty from '../components/Empty';
@@ -24,7 +24,7 @@ import {
   readFileDragPayload,
 } from '../features/files/fileOperations';
 import type { FileOperationItem } from '../features/files/fileOperations';
-import { describeFile, formatSize } from '../features/files/fileUtils';
+import { describeFile, formatSize, MAX_UPLOAD_FILE_BYTES } from '../features/files/fileUtils';
 import Inspector from '../features/inspector/Inspector';
 import DocumentPreview from '../features/preview/DocumentPreview';
 import DocumentTabs from '../features/preview/DocumentTabs';
@@ -125,6 +125,7 @@ export default function App() {
   const [folders, setFolders] = useState<Record<number, Folder>>({});
   const [children, setChildren] = useState<Record<number, number[]>>({});
   const [treeFiles, setTreeFiles] = useState<Record<number, ContentItem[]>>({});
+  const [treeHasMoreFiles, setTreeHasMoreFiles] = useState<Record<number, boolean>>({});
   const [managingFiles, setManagingFiles] = useState(false);
   const [immersive, setImmersive] = useState(false);
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
@@ -283,6 +284,7 @@ export default function App() {
     setFolders({});
     setChildren({});
     setTreeFiles({});
+    setTreeHasMoreFiles({});
     setManagingFiles(false);
     setImmersive(false);
     setExpanded(new Set());
@@ -308,6 +310,20 @@ export default function App() {
     setError(userErrorMessage(cause));
   }, [clearSession]);
 
+  useEffect(() => {
+    if (isOfflinePreview) return;
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== TOKEN_KEY) return;
+      if (!event.newValue) {
+        clearSession();
+      } else if (event.newValue !== token) {
+        setAuthToken(event.newValue);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [clearSession, token]);
+
   const loadChildren = useCallback(async (folderId: number, contentsRequest?: Promise<Page<ContentItem>>, contentsSort: { sort: ContentSortField; order: SortOrder } = { sort: 'name', order: 'asc' }) => {
     const generation = sessionGenerationRef.current;
     const requestId = (treeRequestsRef.current.get(folderId) || 0) + 1;
@@ -321,14 +337,9 @@ export default function App() {
       return next;
     });
     setChildren(previous => ({ ...previous, [folderId]: result.children.map(child => child.id) }));
-    const items = [...first.items];
-    for (let page = 2; page <= first.total_pages; page += 1) {
-      if (!isCurrent()) return;
-      items.push(...(await api.contents(folderId, page, contentsSort)).items);
-    }
-    if (isCurrent()) {
-      setTreeFiles(previous => ({ ...previous, [folderId]: items.filter(item => item.type === 'file').sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true })) }));
-    }
+    // 仅取第一页构建左侧树预览列表，避免大目录串行拉穿所有分页触发请求风暴
+    setTreeFiles(previous => ({ ...previous, [folderId]: first.items.filter(item => item.type === 'file').sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true })) }));
+    setTreeHasMoreFiles(previous => ({ ...previous, [folderId]: first.total_pages > 1 }));
   }, []);
 
   const loadFolder = useCallback(async (
@@ -362,50 +373,29 @@ export default function App() {
   useEffect(() => {
     setSearchPaths({});
     if (!searchPage || rootId == null) return;
+    const ids = [...new Set(searchPage.items.map(item => item.parent_id).filter((id): id is number => id != null))];
+    if (!ids.length) return;
     let cancelled = false;
     const generation = sessionGenerationRef.current;
-    const known = new Map<number, Folder>(Object.entries(foldersRef.current).map(([id, folder]) => [Number(id), folder]));
-    const pending = new Map<number, Promise<Folder>>();
-    const fetchFolder = (id: number): Promise<Folder> => {
-      const cached = known.get(id);
-      if (cached) return Promise.resolve(cached);
-      const existing = pending.get(id);
-      if (existing) return existing;
-      const request = api.children(id).then(result => {
-        known.set(id, result.folder);
-        for (const child of result.children) known.set(child.id, child);
-        if (!cancelled && generation === sessionGenerationRef.current) {
-          setFolders(previous => ({ ...previous, [result.folder.id]: result.folder, ...Object.fromEntries(result.children.map(child => [child.id, child])) }));
-          setChildren(previous => ({ ...previous, [id]: result.children.map(child => child.id) }));
-        }
-        return result.folder;
-      });
-      pending.set(id, request);
-      return request;
-    };
-    const resolvePath = async (folderId: number): Promise<string | null> => {
-      const names: string[] = [];
-      const visited = new Set<number>();
-      let id: number | null = folderId;
-      while (id != null && !visited.has(id)) {
-        visited.add(id);
-        const folder: Folder = await fetchFolder(id);
-        if (id === rootId) return ['我的空间', ...names].join(' / ');
-        names.unshift(folder.name);
-        id = folder.parent_id;
+
+    // 优先通过批量接口一次请求解析全部搜索结果路径，彻底消除递归 N+1 请求风暴
+    api.folderPaths(ids).then(res => {
+      if (cancelled || generation !== sessionGenerationRef.current) return;
+      const mapped: Record<number, string | null> = {};
+      for (const id of ids) {
+        mapped[id] = res.paths?.[String(id)] ?? null;
       }
-      return null;
-    };
-    const ids = new Set(searchPage.items.map(item => item.parent_id).filter((id): id is number => id != null));
-    for (const id of ids) {
-      void resolvePath(id).then(path => {
-        if (!cancelled && generation === sessionGenerationRef.current) setSearchPaths(previous => ({ ...previous, [id]: path }));
-      }).catch(cause => {
-        if (cancelled || generation !== sessionGenerationRef.current) return;
-        if (cause instanceof ApiError && cause.status === 401) handleError(cause);
-        else setSearchPaths(previous => ({ ...previous, [id]: null }));
-      });
-    }
+      setSearchPaths(mapped);
+    }).catch(cause => {
+      if (cancelled || generation !== sessionGenerationRef.current) return;
+      if (cause instanceof ApiError && cause.status === 401) {
+        handleError(cause);
+        return;
+      }
+      const empty: Record<number, string | null> = {};
+      for (const id of ids) empty[id] = null;
+      setSearchPaths(empty);
+    });
     return () => { cancelled = true; };
   }, [searchPage, rootId, handleError]);
 
@@ -796,8 +786,10 @@ export default function App() {
     uploadAbortRef.current = controller;
     uploadInProgressRef.current = true;
     let succeeded = 0;
+    let instantHits = 0;
     let failed = retainedFailures.length;
     let transferredBytes = 0;
+    let remainingQuota = quota?.remaining ?? null;
     const totalBytes = files.reduce((total, file) => total + file.size, 0);
     const failures: UploadProgress['failures'] = [...retainedFailures];
     const progress = (status: UploadProgress['status'], phase: UploadProgress['phase'], currentName: string | null, currentPercent = 0, currentSize = 0) => {
@@ -811,16 +803,30 @@ export default function App() {
     try {
       for (const file of files) {
         if (controller.signal.aborted) break;
+        if (file.size > MAX_UPLOAD_FILE_BYTES) {
+          failed += 1;
+          failures.push({ file, message: `单文件超过系统上限（${formatSize(MAX_UPLOAD_FILE_BYTES)}）` });
+          progress('uploading', 'transferring', file.name, 0, 0);
+          continue;
+        }
+        if (remainingQuota != null && file.size > remainingQuota) {
+          failed += 1;
+          failures.push({ file, message: `剩余存储空间不足（仅剩 ${formatSize(remainingQuota)}）` });
+          progress('uploading', 'transferring', file.name, 0, 0);
+          continue;
+        }
         let currentTransferred = 0;
         progress('uploading', 'transferring', file.name);
         try {
-          await api.uploadWithProgress(folderId, file, controller.signal, percent => {
+          const uploaded = await api.uploadWithProgress(folderId, file, controller.signal, percent => {
             if (generation !== uploadGenerationRef.current) return;
             currentTransferred = Math.round(file.size * percent / 100);
             progress('uploading', percent >= 100 ? 'processing' : 'transferring', file.name, percent, file.size);
           });
           transferredBytes += file.size;
+          if (remainingQuota != null) remainingQuota = Math.max(0, remainingQuota - file.size);
           succeeded += 1;
+          if (uploaded.instant_upload) instantHits += 1;
         } catch (cause) {
           transferredBytes += currentTransferred;
           if (controller.signal.aborted) break;
@@ -838,7 +844,7 @@ export default function App() {
       }
       if (generation !== uploadGenerationRef.current) return;
       progress(controller.signal.aborted ? 'cancelled' : 'complete', 'refreshing', null);
-      if (succeeded) toast(`成功上传 ${succeeded} 个文件`);
+      if (succeeded) toast(instantHits > 0 ? `成功上传 ${succeeded} 个文件（其中 ${instantHits} 个秒传）` : `成功上传 ${succeeded} 个文件`);
     } finally {
       if (generation === uploadGenerationRef.current) {
         uploadInProgressRef.current = false;
@@ -935,7 +941,8 @@ export default function App() {
     }
     setActiveFileId(null);
     setSelectedItems([]);
-    setInlineEdit({ mode: 'create', kind, initialValue: uniqueDraftName(listing?.items || [], baseName) });
+    const knownItems = [...(listing?.items || []), ...(treeFiles[activeFolderId] || [])];
+    setInlineEdit({ mode: 'create', kind, initialValue: uniqueDraftName(knownItems, baseName) });
   }
 
   function startCreateInside(folderId: number, kind: 'folder' | 'note') {
@@ -1009,6 +1016,42 @@ export default function App() {
       setInlineEdit(null);
       setSelectedItems([]);
       await refresh();
+      return true;
+    } catch (cause) {
+      handleError(cause);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function renameFileInline(target: ContentItem, rawName: string): Promise<boolean> {
+    const name = rawName.trim();
+    if (!validItemName(name)) {
+      setError('请输入有效名称，不能包含斜杠。');
+      return false;
+    }
+    if (name === target.name) return true;
+    const draft = markdownDrafts[target.id];
+    if (draft?.state === 'saving') {
+      setError('文件仍在保存中，请稍候再重命名。');
+      return false;
+    }
+    const renamedDescriptor = describeFile(name);
+    if (draftHasUnsavedChanges(draft) && !(renamedDescriptor.preview === 'markdown' || renamedDescriptor.kind === 'text')) {
+      setError('该文件仍有未保存的文本草稿，请先保存或放弃草稿后再更改为其他文件类型。');
+      return false;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await api.renameFile(target.id, name);
+      setTabs(previous => previous.map(file => file.id === target.id ? { ...file, name } : file));
+      if (target.parent_id != null && target.parent_id !== activeFolderId) {
+        await loadChildren(target.parent_id).catch(() => undefined);
+      }
+      await refresh();
+      toast('已重命名');
       return true;
     } catch (cause) {
       handleError(cause);
@@ -1293,7 +1336,7 @@ export default function App() {
       }}><Icon name={icon} size={20} /></button>)}</div><button type="button" ref={settingsTriggerRef} className={`rail-button rail-settings ${settingsOpen ? 'active' : ''}`} title="设置" aria-label="设置" aria-pressed={settingsOpen} onClick={() => { setMobileExplorerOpen(false); setSettingsOpen(true); }}><Icon name="settings" size={20} /></button></nav>
       {mobileExplorerOpen && !layout.showLeft && <button type="button" className="mobile-explorer-backdrop" aria-label="关闭目录" onClick={() => setMobileExplorerOpen(false)} />}
       <Explorer width={layout.showLeft ? layout.left : undefined} mobileOpen={mobileExplorerOpen && !layout.showLeft} onCloseMobile={() => { setMobileExplorerOpen(false); mobileFilesButtonRef.current?.focus(); }} rootId={rootId} activeFolderId={activeFolderId} activeFileId={activeFileId} folders={folders}
-        files={treeFiles} onOpenFile={openFile} onDownload={item => void download(item)} onRenameFile={beginRename}
+        files={treeFiles} hasMoreFiles={treeHasMoreFiles} onOpenFile={openFile} onDownload={item => void download(item)} onRenameFile={renameFileInline}
         loading={loadingSection === 'files'} loadError={listError?.section === 'files' ? listError.message : null} onRetry={retryList}
         onManage={() => { setManagingFiles(true); setSection('files'); setActiveFileId(null); setMobileExplorerOpen(false); }}
         children={children} expanded={expanded} busy={busy} uploading={uploadProgress?.status === 'uploading'} onSelectFolder={selectFolder}
