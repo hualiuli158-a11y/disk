@@ -6,11 +6,23 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
+
+func NormalizeRedisClient(client redis.UniversalClient) redis.UniversalClient {
+	if client == nil {
+		return nil
+	}
+	v := reflect.ValueOf(client)
+	if v.Kind() == reflect.Ptr && v.IsNil() {
+		return nil
+	}
+	return client
+}
 
 //go:embed lua/lock_release.lua
 var lockReleaseLua string
@@ -28,11 +40,11 @@ var uploadConcurrencyAcquireLua string
 var uploadConcurrencyReleaseLua string
 
 var (
-	scriptLockRelease         = redis.NewScript(lockReleaseLua)
-	scriptQuotaReserve        = redis.NewScript(quotaReserveLua)
-	scriptQuotaRollback       = redis.NewScript(quotaRollbackLua)
-	scriptUploadAcquire       = redis.NewScript(uploadConcurrencyAcquireLua)
-	scriptUploadRelease       = redis.NewScript(uploadConcurrencyReleaseLua)
+	scriptLockRelease   = redis.NewScript(lockReleaseLua)
+	scriptQuotaReserve  = redis.NewScript(quotaReserveLua)
+	scriptQuotaRollback = redis.NewScript(quotaRollbackLua)
+	scriptUploadAcquire = redis.NewScript(uploadConcurrencyAcquireLua)
+	scriptUploadRelease = redis.NewScript(uploadConcurrencyReleaseLua)
 )
 
 // DistributedLock 基于 Redis SET NX EX + Lua 原子校验释放的分布式锁（对齐 Java RedisDistributedLock）。
@@ -41,7 +53,7 @@ type DistributedLock struct {
 }
 
 func NewDistributedLock(client redis.UniversalClient) *DistributedLock {
-	return &DistributedLock{client: client}
+	return &DistributedLock{client: NormalizeRedisClient(client)}
 }
 
 // TryLock 尝试加锁；若 client 为 nil（未启用 Redis）默认返回单机透传 token 保证本地兼容。
@@ -82,11 +94,11 @@ type UploadConcurrencyGuard struct {
 }
 
 const (
-	UploadAcquireAllowed        = 1
-	UploadAcquireUserLimited    = 0
-	UploadAcquireGlobalLimited  = -1
-	defaultUploadLeaseTTL       = 30 * time.Minute
-	defaultUploadContainerTTL   = 35 * time.Minute
+	UploadAcquireAllowed       = 1
+	UploadAcquireUserLimited   = 0
+	UploadAcquireGlobalLimited = -1
+	defaultUploadLeaseTTL      = 30 * time.Minute
+	defaultUploadContainerTTL  = 35 * time.Minute
 )
 
 func NewUploadConcurrencyGuard(client redis.UniversalClient, userLimit, globalLimit int) *UploadConcurrencyGuard {
@@ -97,7 +109,7 @@ func NewUploadConcurrencyGuard(client redis.UniversalClient, userLimit, globalLi
 		globalLimit = 16
 	}
 	return &UploadConcurrencyGuard{
-		client:       client,
+		client:       NormalizeRedisClient(client),
 		userLimit:    userLimit,
 		globalLimit:  globalLimit,
 		leaseTTL:     defaultUploadLeaseTTL,
@@ -154,7 +166,7 @@ type QuotaGuard struct {
 
 func NewQuotaGuard(client redis.UniversalClient) *QuotaGuard {
 	return &QuotaGuard{
-		client:   client,
+		client:   NormalizeRedisClient(client),
 		cacheTTL: 10 * time.Minute,
 	}
 }

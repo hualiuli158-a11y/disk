@@ -452,3 +452,21 @@ func (s *FolderContentsService) ListContents(ctx context.Context, input FolderCo
 		SortOrder:  input.SortOrder,
 	}, nil
 }
+
+type FolderPathsService struct {
+	folders FolderPathsRepository
+}
+
+func NewFolderPathsService(folders FolderPathsRepository) *FolderPathsService {
+	return &FolderPathsService{folders: folders}
+}
+
+func (s *FolderPathsService) ResolveFolderPaths(ctx context.Context, userID uint64, folderIDs []uint64) (map[string]string, error) {
+	if userID == 0 {
+		return nil, ErrFolderUserNotFound
+	}
+	if len(folderIDs) == 0 {
+		return map[string]string{}, nil
+	}
+	return s.folders.ResolveFolderPaths(ctx, userID, folderIDs)
+}

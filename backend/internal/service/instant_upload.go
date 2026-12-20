@@ -56,9 +56,11 @@ type ChallengeView struct {
 }
 
 type InstantUploadDecision struct {
-	Status    string            `json:"status"` // MISS | CHALLENGE | HIT
-	Challenge *ChallengeView    `json:"challenge,omitempty"`
-	File      *UploadFileOutput `json:"file,omitempty"`
+	Status            string            `json:"status"` // MISS | CHALLENGE | HIT
+	Hit               bool              `json:"hit"`
+	ChallengeRequired bool              `json:"challenge_required,omitempty"`
+	Challenge         *ChallengeView    `json:"challenge,omitempty"`
+	File              *UploadFileOutput `json:"file,omitempty"`
 }
 
 type InstantUploadInput struct {
@@ -92,9 +94,9 @@ type InstantUploadService struct {
 	quotaGuard *concurrency.QuotaGuard
 	metrics    *observability.DiskMetrics
 
-	mu         sync.Mutex
-	localPop   map[string]storedChallenge
-	localRL    map[uint64]localRateEntry
+	mu       sync.Mutex
+	localPop map[string]storedChallenge
+	localRL  map[uint64]localRateEntry
 }
 
 func NewInstantUploadService(
@@ -107,7 +109,7 @@ func NewInstantUploadService(
 	return &InstantUploadService{
 		repo:       repo,
 		objects:    objects,
-		redis:      redisClient,
+		redis:      concurrency.NormalizeRedisClient(redisClient),
 		quotaGuard: quotaGuard,
 		metrics:    metrics,
 		localPop:   make(map[string]storedChallenge),
@@ -148,7 +150,7 @@ func (s *InstantUploadService) ProbeOrComplete(ctx context.Context, input Instan
 		return nil, err
 	}
 	if physical == nil {
-		return &InstantUploadDecision{Status: "MISS"}, nil
+		return &InstantUploadDecision{Status: "MISS", Hit: false}, nil
 	}
 
 	token := strings.TrimSpace(input.ChallengeToken)
@@ -157,7 +159,12 @@ func (s *InstantUploadService) ProbeOrComplete(ctx context.Context, input Instan
 		if err != nil {
 			return nil, err
 		}
-		return &InstantUploadDecision{Status: "CHALLENGE", Challenge: view}, nil
+		return &InstantUploadDecision{
+			Status:            "CHALLENGE",
+			Hit:               false,
+			ChallengeRequired: true,
+			Challenge:         view,
+		}, nil
 	}
 
 	if err := s.verifyProof(ctx, input.UserID, sha, physical.StorageKey, token, input.ProofSHA256); err != nil {
@@ -167,7 +174,7 @@ func (s *InstantUploadService) ProbeOrComplete(ctx context.Context, input Instan
 	logical, committedPhysical, err := s.repo.CreateInstantFile(ctx, input.UserID, input.FolderID, name, sha)
 	if err != nil {
 		if errors.Is(err, repository.ErrPhysicalObjectEvicted) {
-			return &InstantUploadDecision{Status: "MISS"}, nil
+			return &InstantUploadDecision{Status: "MISS", Hit: false}, nil
 		}
 		s.metrics.RecordUpload(false, true)
 		switch {
@@ -190,13 +197,15 @@ func (s *InstantUploadService) ProbeOrComplete(ctx context.Context, input Instan
 	s.metrics.RecordUpload(true, true)
 	return &InstantUploadDecision{
 		Status: "HIT",
+		Hit:    true,
 		File: &UploadFileOutput{
-			ID:        logical.ID,
-			FolderID:  logical.FolderID,
-			Name:      logical.Name,
-			Size:      committedPhysical.Size,
-			SHA256:    committedPhysical.SHA256,
-			CreatedAt: logical.CreatedAt,
+			ID:            logical.ID,
+			FolderID:      logical.FolderID,
+			Name:          logical.Name,
+			Size:          committedPhysical.Size,
+			SHA256:        committedPhysical.SHA256,
+			CreatedAt:     logical.CreatedAt,
+			InstantUpload: true,
 		},
 	}, nil
 }

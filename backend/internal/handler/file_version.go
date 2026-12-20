@@ -50,7 +50,6 @@ func fileAndVersionIDs(c *gin.Context) (uint64, uint64, bool) {
 func (h *FileVersionHandler) ListFileVersions(c *gin.Context) {
 	userID, ok := authenticatedUserID(c)
 	if !ok {
-		app.NewResponse(c).ToErrorResponse(errcode.AuthenticationRequired)
 		return
 	}
 	fileID, err := strconv.ParseUint(c.Param("id"), 10, 64)
@@ -76,7 +75,6 @@ func (h *FileVersionHandler) ListFileVersions(c *gin.Context) {
 func (h *FileVersionHandler) DownloadFileVersion(c *gin.Context) {
 	userID, ok := authenticatedUserID(c)
 	if !ok {
-		app.NewResponse(c).ToErrorResponse(errcode.AuthenticationRequired)
 		return
 	}
 	fileID, versionID, ok := fileAndVersionIDs(c)
@@ -114,7 +112,6 @@ func (h *FileVersionHandler) DownloadFileVersion(c *gin.Context) {
 func (h *FileVersionHandler) RestoreFileVersion(c *gin.Context) {
 	userID, ok := authenticatedUserID(c)
 	if !ok {
-		app.NewResponse(c).ToErrorResponse(errcode.AuthenticationRequired)
 		return
 	}
 	fileID, versionID, ok := fileAndVersionIDs(c)

@@ -51,3 +51,26 @@ func TestFileMetadataCache_L1L2AndEvict(t *testing.T) {
 		t.Fatalf("expected DB reload after evict, loads=%d err=%v", loads.Load(), err)
 	}
 }
+
+func TestCaches_HandleTypedNilRedisClientWithoutPanic(t *testing.T) {
+	var typedNil *redis.Client
+	ctx := context.Background()
+
+	metaCache := NewFileMetadataCache(typedNil, nil)
+	meta, err := metaCache.GetOrLoad(ctx, 7, func(context.Context) (*FileDownloadMeta, error) {
+		return &FileDownloadMeta{FileID: 7, Name: "a.txt"}, nil
+	})
+	if err != nil || meta == nil || meta.Name != "a.txt" {
+		t.Fatalf("unexpected meta result: meta=%+v err=%v", meta, err)
+	}
+	metaCache.Evict(ctx, 7)
+
+	rootCache := NewRootFolderCache(typedNil)
+	rootID, err := rootCache.GetOrLoad(ctx, 1, func(context.Context) (uint64, error) {
+		return 101, nil
+	})
+	if err != nil || rootID != 101 {
+		t.Fatalf("unexpected root result: id=%d err=%v", rootID, err)
+	}
+	rootCache.Evict(ctx, 1)
+}

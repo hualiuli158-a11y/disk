@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"disk/internal/cache"
 	"disk/internal/model"
@@ -355,4 +357,95 @@ func (r *FoldersRepository) ListContents(
 	}
 
 	return &folder, items, total, nil
+}
+
+// ResolveFolderPaths 批量解析目录面包屑展示路径（如 "我的空间 / 项目资料 / 2026"），
+// 按层级前沿批量 IN 查询父链，消除前端搜索结果页递归 N+1 请求。
+func (r *FoldersRepository) ResolveFolderPaths(ctx context.Context, userID uint64, folderIDs []uint64) (map[string]string, error) {
+	paths := make(map[string]string)
+	if len(folderIDs) == 0 {
+		return paths, nil
+	}
+
+	targets := make([]uint64, 0, min(len(folderIDs), 100))
+	targetSet := make(map[uint64]struct{}, min(len(folderIDs), 100))
+	for _, id := range folderIDs {
+		if id == 0 {
+			continue
+		}
+		if _, exists := targetSet[id]; exists {
+			continue
+		}
+		targetSet[id] = struct{}{}
+		targets = append(targets, id)
+		if len(targets) >= 100 {
+			break
+		}
+	}
+	if len(targets) == 0 {
+		return paths, nil
+	}
+
+	loaded := make(map[uint64]model.Folder, len(targets)*2)
+	frontier := make([]uint64, len(targets))
+	copy(frontier, targets)
+
+	for depth := 0; len(frontier) > 0 && depth < 64; depth++ {
+		var batch []model.Folder
+		if err := r.db.WithContext(ctx).
+			Select("id", "parent_id", "name").
+			Where("user_id = ? AND id IN ?", userID, frontier).
+			Find(&batch).Error; err != nil {
+			return nil, fmt.Errorf("batch load folders for paths: %w", err)
+		}
+		for _, folder := range batch {
+			loaded[folder.ID] = folder
+		}
+		nextFrontier := make([]uint64, 0)
+		nextSeen := make(map[uint64]struct{})
+		for _, folder := range batch {
+			if folder.ParentID != nil {
+				pid := *folder.ParentID
+				if _, alreadyLoaded := loaded[pid]; !alreadyLoaded {
+					if _, queued := nextSeen[pid]; !queued {
+						nextSeen[pid] = struct{}{}
+						nextFrontier = append(nextFrontier, pid)
+					}
+				}
+			}
+		}
+		frontier = nextFrontier
+	}
+
+	for _, targetID := range targets {
+		segments := make([]string, 0, 4)
+		visited := make(map[uint64]struct{}, 4)
+		cursor := targetID
+		reachedRoot := false
+		for {
+			if _, loop := visited[cursor]; loop {
+				break
+			}
+			visited[cursor] = struct{}{}
+			current, ok := loaded[cursor]
+			if !ok {
+				break
+			}
+			if current.ParentID == nil {
+				reachedRoot = true
+				break
+			}
+			segments = append(segments, current.Name)
+			cursor = *current.ParentID
+		}
+		if reachedRoot {
+			full := make([]string, 0, len(segments)+1)
+			full = append(full, "我的空间")
+			for i := len(segments) - 1; i >= 0; i-- {
+				full = append(full, segments[i])
+			}
+			paths[strconv.FormatUint(targetID, 10)] = strings.Join(full, " / ")
+		}
+	}
+	return paths, nil
 }

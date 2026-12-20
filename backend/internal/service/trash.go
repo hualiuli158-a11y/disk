@@ -27,6 +27,7 @@ type TrashService struct {
 	objects     ObjectStorage
 	asyncOutbox bool
 	lock        *concurrency.DistributedLock
+	quotaGuard  *concurrency.QuotaGuard
 }
 
 func NewTrashService(trash TrashRepository, objects ObjectStorage) *TrashService {
@@ -40,6 +41,11 @@ func (s *TrashService) WithAsyncOutbox(enabled bool) *TrashService {
 
 func (s *TrashService) WithDistributedLock(lock *concurrency.DistributedLock) *TrashService {
 	s.lock = lock
+	return s
+}
+
+func (s *TrashService) WithQuotaGuard(quotaGuard *concurrency.QuotaGuard) *TrashService {
+	s.quotaGuard = quotaGuard
 	return s
 }
 
@@ -144,6 +150,9 @@ func (s *TrashService) permanentlyDeleteTrash(
 		return nil, err
 	}
 
+	if s.quotaGuard != nil {
+		_ = s.quotaGuard.Evict(ctx, userID)
+	}
 	output := &PermanentDeleteOutput{}
 	deleteCtx := ctx
 	if detachObjectCleanup {

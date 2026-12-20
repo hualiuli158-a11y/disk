@@ -70,13 +70,14 @@ func NewRabbitClient(amqpURL string, redisClient redis.UniversalClient, metrics 
 		_ = conn.Close()
 		return nil, fmt.Errorf("enable publisher confirms: %w", err)
 	}
+	normalizedRedis := concurrency.NormalizeRedisClient(redisClient)
 	return &RabbitClient{
 		conn:     conn,
 		pubCh:    ch,
 		confirms: ch.NotifyPublish(make(chan amqp.Confirmation, 16)),
 		returns:  ch.NotifyReturn(make(chan amqp.Return, 16)),
-		redis:    redisClient,
-		lock:     concurrency.NewDistributedLock(redisClient),
+		redis:    normalizedRedis,
+		lock:     concurrency.NewDistributedLock(normalizedRedis),
 		metrics:  metrics,
 	}, nil
 }

@@ -897,3 +897,59 @@ func TestFolderContentsHandler(t *testing.T) {
 		})
 	}
 }
+
+type stubFolderPathsRepository struct {
+	receivedUserID uint64
+	receivedIDs    []uint64
+	paths          map[string]string
+	err            error
+}
+
+func (r *stubFolderPathsRepository) ResolveFolderPaths(_ context.Context, userID uint64, folderIDs []uint64) (map[string]string, error) {
+	r.receivedUserID = userID
+	r.receivedIDs = folderIDs
+	if r.err != nil {
+		return nil, r.err
+	}
+	return r.paths, nil
+}
+
+func TestFolderPathsHandler(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := &stubFolderPathsRepository{
+		paths: map[string]string{
+			"2": "我的空间 / 文档",
+			"5": "我的空间 / 文档 / 2026",
+		},
+	}
+	svc := service.NewFolderPathsService(repo)
+	h := NewFolderPathsHandler(svc, logger.NewLogger(io.Discard))
+
+	router := gin.New()
+	router.GET("/api/folders/paths", func(c *gin.Context) {
+		c.Set("user_id", uint64(42))
+		h.ResolveFolderPaths(c)
+	})
+
+	resp := httptest.NewRecorder()
+	router.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/folders/paths?ids=2,5", nil))
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.Code)
+	}
+	var body FolderPathsResponse
+	if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode paths response: %v", err)
+	}
+	if body.Paths["2"] != "我的空间 / 文档" || body.Paths["5"] != "我的空间 / 文档 / 2026" {
+		t.Fatalf("unexpected paths: %+v", body.Paths)
+	}
+	if repo.receivedUserID != 42 || len(repo.receivedIDs) != 2 || repo.receivedIDs[0] != 2 || repo.receivedIDs[1] != 5 {
+		t.Fatalf("unexpected repo call: user=%d ids=%v", repo.receivedUserID, repo.receivedIDs)
+	}
+
+	badResp := httptest.NewRecorder()
+	router.ServeHTTP(badResp, httptest.NewRequest(http.MethodGet, "/api/folders/paths?ids=2,abc", nil))
+	if badResp.Code != http.StatusBadRequest {
+		t.Fatalf("invalid ids status = %d, want 400", badResp.Code)
+	}
+}

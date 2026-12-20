@@ -1,9 +1,9 @@
 package handler
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"context"
 	"errors"
 	"io"
 	"mime"
@@ -774,7 +774,14 @@ func resolveDownloadContentType(fileName string) string {
 	case strings.HasSuffix(lower, ".txt"), strings.HasSuffix(lower, ".log"),
 		strings.HasSuffix(lower, ".yml"), strings.HasSuffix(lower, ".yaml"),
 		strings.HasSuffix(lower, ".xml"), strings.HasSuffix(lower, ".html"),
-		strings.HasSuffix(lower, ".css"):
+		strings.HasSuffix(lower, ".css"), strings.HasSuffix(lower, ".js"),
+		strings.HasSuffix(lower, ".ts"), strings.HasSuffix(lower, ".tsx"),
+		strings.HasSuffix(lower, ".jsx"), strings.HasSuffix(lower, ".java"),
+		strings.HasSuffix(lower, ".go"), strings.HasSuffix(lower, ".py"),
+		strings.HasSuffix(lower, ".c"), strings.HasSuffix(lower, ".cpp"),
+		strings.HasSuffix(lower, ".h"), strings.HasSuffix(lower, ".sh"),
+		strings.HasSuffix(lower, ".sql"), strings.HasSuffix(lower, ".ini"),
+		strings.HasSuffix(lower, ".conf"):
 		return "text/plain; charset=utf-8"
 	default:
 		return "application/octet-stream"

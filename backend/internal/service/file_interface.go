@@ -10,15 +10,7 @@ import (
 )
 
 type UploadFileRepository interface {
-	CreateUploadedFile(
-		ctx context.Context,
-		userID uint64,
-		folderID uint64,
-		name string,
-		sha256Value string,
-		size int64,
-		storageKey string,
-	) (*model.File, *model.PhysicalFile, bool, error)
+	CreateUploadedFile(ctx context.Context, userID uint64, folderID uint64, name string, sha256Value string, size int64, storageKey string) (*model.File, *model.PhysicalFile, bool, error)
 }
 
 type ListFilesRepository interface {

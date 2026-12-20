@@ -17,26 +17,27 @@ import (
 
 // Handlers 集中保存 HTTP 路由需要的业务处理器。
 type Handlers struct {
-	Login             *handler.LoginHandler
-	Register          *handler.RegisterHandler
-	Profile           *handler.ProfileHandler
-	Quota             *handler.QuotaHandler
-	Folders           *handler.ChildFoldersCreateHandler
-	ListFolders       *handler.ListFoldersHandler
-	Rename            *handler.RenameFolderHandler
-	Children          *handler.ListFolderChildrenHandler
-	Delete            *handler.DeleteFolderHandler
-	Move              *handler.MoveFolderHandler
-	Contents          *handler.FolderContentsHandler
-	UploadFile        *handler.UploadFileHandler
-	ListFiles         *handler.ListFilesHandler
-	DownloadFile      *handler.DownloadFileHandler
-	UpdateFileContent *handler.UpdateFileContentHandler
-	FileVersions      *handler.FileVersionHandler
-	DeleteFile        *handler.DeleteFileHandler
-	RenameFile        *handler.RenameFileHandler
-	MoveFile          *handler.MoveFileHandler
-	Search            *handler.SearchHandler
+	Login                  *handler.LoginHandler
+	Register               *handler.RegisterHandler
+	Profile                *handler.ProfileHandler
+	Quota                  *handler.QuotaHandler
+	Folders                *handler.ChildFoldersCreateHandler
+	ListFolders            *handler.ListFoldersHandler
+	Rename                 *handler.RenameFolderHandler
+	Children               *handler.ListFolderChildrenHandler
+	Delete                 *handler.DeleteFolderHandler
+	Move                   *handler.MoveFolderHandler
+	Contents               *handler.FolderContentsHandler
+	FolderPaths            *handler.FolderPathsHandler
+	UploadFile             *handler.UploadFileHandler
+	ListFiles              *handler.ListFilesHandler
+	DownloadFile           *handler.DownloadFileHandler
+	UpdateFileContent      *handler.UpdateFileContentHandler
+	FileVersions           *handler.FileVersionHandler
+	DeleteFile             *handler.DeleteFileHandler
+	RenameFile             *handler.RenameFileHandler
+	MoveFile               *handler.MoveFileHandler
+	Search                 *handler.SearchHandler
 	Trash                  *handler.TrashHandler
 	InstantUpload          *handler.InstantUploadHandler
 	UploadConcurrencyGuard *concurrency.UploadConcurrencyGuard
@@ -53,10 +54,11 @@ func NewRouter(baseLogger *logger.Logger, jwtService *app.JWTService, handlers H
 	if handlers.MetricsEnabled {
 		r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 	}
+	redisClient := concurrency.NormalizeRedisClient(handlers.RedisClient)
 	makeLimiter := func(perMin, burst int) middleware.RateLimitChecker {
 		local := middleware.NewRateLimiter(perMin, burst)
-		if handlers.RedisClient != nil {
-			return concurrency.NewRedisTokenBucketLimiter(handlers.RedisClient, perMin, burst, local)
+		if redisClient != nil {
+			return concurrency.NewRedisTokenBucketLimiter(redisClient, perMin, burst, local)
 		}
 		return local
 	}
@@ -77,6 +79,7 @@ func NewRouter(baseLogger *logger.Logger, jwtService *app.JWTService, handlers H
 			r.GET("/swagger/*any", swaggerHandler)
 		}
 	}
+
 	baseLogger.WithFields(logger.Fields{
 		"swagger_enabled": security.SwaggerEnabled,
 		"cors_origins":    len(security.CORSAllowedOrigins),
@@ -90,12 +93,17 @@ func NewRouter(baseLogger *logger.Logger, jwtService *app.JWTService, handlers H
 		authorized.GET("/profile", handlers.Profile.Profile)
 		authorized.GET("/quota", handlers.Quota.GetQuota)
 		authorized.POST("/folders", handlers.Folders.CreateChildFolder)
+		if handlers.FolderPaths != nil {
+			authorized.GET("/folders/paths", handlers.FolderPaths.ResolveFolderPaths)
+		}
 		authorized.GET("/folders/root/children", handlers.ListFolders.ListFolders)
 		authorized.PATCH("/folders/:id", handlers.Rename.RenameFolder)
 		authorized.GET("/folders/:id/children", handlers.Children.ListChildren)
 		authorized.DELETE("/folders/:id", handlers.Delete.DeleteFolder)
 		authorized.PATCH("/folders/:id/move", handlers.Move.MoveFolder)
 		authorized.GET("/folders/:id/contents", handlers.Contents.ListContents)
+
+		//上传文件
 		authorized.POST("/files",
 			middleware.RateLimit(uploadIPLimiter, middleware.ByClientIP("upload")),
 			middleware.RateLimit(uploadUserLimiter, middleware.ByUserID("upload")),
@@ -103,9 +111,12 @@ func NewRouter(baseLogger *logger.Logger, jwtService *app.JWTService, handlers H
 			middleware.MaxBodyBytes(upload.MaxFileBytes, upload.MaxRequestBytes()),
 			handlers.UploadFile.UploadFile,
 		)
+
+		//立即上传
 		if handlers.InstantUpload != nil {
 			authorized.POST("/files/instant", handlers.InstantUpload.InstantUpload)
 		}
+
 		authorized.GET("/folders/:id/files", handlers.ListFiles.ListFiles)
 		authorized.GET("/files/:id/download", handlers.DownloadFile.DownloadFile)
 		authorized.PUT("/files/:id/content", handlers.UpdateFileContent.UpdateFileContent)

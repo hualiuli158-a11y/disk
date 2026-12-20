@@ -10,11 +10,11 @@ import (
 
 // DiskMetrics 暴露与 disk-java 完全对齐的 Prometheus 业务指标，便于 Grafana 统一监控与双版本压测对比。
 type DiskMetrics struct {
-	uploadTotal          *prometheus.CounterVec
-	storagePutDuration   prometheus.Histogram
-	dlqReplayTotal       *prometheus.CounterVec
-	metadataCacheTotal   *prometheus.CounterVec
-	downloadNotModified  prometheus.Counter
+	uploadTotal         *prometheus.CounterVec
+	storagePutDuration  prometheus.Histogram
+	dlqReplayTotal      *prometheus.CounterVec
+	metadataCacheTotal  *prometheus.CounterVec
+	downloadNotModified prometheus.Counter
 }
 
 var defaultMetrics = NewDiskMetrics(prometheus.DefaultRegisterer)

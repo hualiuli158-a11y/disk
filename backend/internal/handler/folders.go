@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"disk/internal/service"
@@ -632,4 +633,68 @@ func parseOptionalPositiveInt(value string, defaultValue int) (int, error) {
 		return 0, errors.New("value must be a positive integer")
 	}
 	return parsed, nil
+}
+
+type FolderPathsHandler struct {
+	folders    *service.FolderPathsService
+	baselogger *logger.Logger
+}
+
+func NewFolderPathsHandler(folders *service.FolderPathsService, baselogger *logger.Logger) *FolderPathsHandler {
+	return &FolderPathsHandler{folders: folders, baselogger: baselogger}
+}
+
+type FolderPathsResponse struct {
+	Paths map[string]string `json:"paths"`
+}
+
+// ResolveFolderPaths 批量解析指定目录列表的面包屑展示路径。
+// @Summary 批量解析目录展示路径
+// @Tags 文件夹
+// @Produce json
+// @Security BearerAuth
+// @Param ids query string false "逗号分隔的目录 ID 列表，最多 100 个"
+// @Success 200 {object} FolderPathsResponse "解析成功"
+// @Router /api/folders/paths [get]
+func (h *FolderPathsHandler) ResolveFolderPaths(c *gin.Context) {
+	value, exists := c.Get("user_id")
+	userID, valid := value.(uint64)
+	if !exists || !valid || userID == 0 {
+		app.NewResponse(c).ToErrorResponse(errcode.AuthenticationRequired)
+		return
+	}
+
+	rawValues := c.QueryArray("ids")
+	ids := make([]uint64, 0, len(rawValues))
+	for _, rawGroup := range rawValues {
+		for _, part := range strings.Split(rawGroup, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			parsed, err := strconv.ParseUint(part, 10, 64)
+			if err != nil {
+				app.NewResponse(c).ToErrorResponse(errcode.InvalidParams)
+				return
+			}
+			if parsed > 0 {
+				ids = append(ids, parsed)
+			}
+		}
+	}
+
+	paths, err := h.folders.ResolveFolderPaths(c.Request.Context(), userID, ids)
+	if errors.Is(err, service.ErrFolderUserNotFound) {
+		app.NewResponse(c).ToErrorResponse(errcode.AuthenticationRequired)
+		return
+	}
+	if err != nil {
+		h.baselogger.WithContext(c.Request.Context()).Errorf("resolve folder paths failed: %v", err)
+		app.NewResponse(c).ToErrorResponse(errcode.ErrListFoldersFailed)
+		return
+	}
+	if paths == nil {
+		paths = map[string]string{}
+	}
+	app.NewResponse(c).ToResponse(FolderPathsResponse{Paths: paths})
 }

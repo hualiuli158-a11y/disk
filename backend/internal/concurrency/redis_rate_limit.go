@@ -71,7 +71,7 @@ func NewRedisTokenBucketLimiter(client redis.UniversalClient, perMinute, burst i
 		ttl = 120
 	}
 	return &RedisTokenBucketLimiter{
-		client:     client,
+		client:     NormalizeRedisClient(client),
 		ratePerSec: rate,
 		burst:      float64(burst),
 		ttlSeconds: ttl,
@@ -134,7 +134,7 @@ func NewRedisLoginAttemptGuard(
 		blockDuration = 5 * time.Minute
 	}
 	return &RedisLoginAttemptGuard{
-		client:        client,
+		client:        NormalizeRedisClient(client),
 		failureLimit:  int64(failureLimit),
 		blockDuration: blockDuration,
 		fallback:      fallback,

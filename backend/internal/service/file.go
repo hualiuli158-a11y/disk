@@ -89,12 +89,13 @@ type UploadFileInput struct {
 }
 
 type UploadFileOutput struct {
-	ID        uint64
-	FolderID  uint64
-	Name      string
-	Size      int64
-	SHA256    string
-	CreatedAt time.Time
+	ID            uint64    `json:"id"`
+	FolderID      uint64    `json:"folder_id"`
+	Name          string    `json:"name"`
+	Size          int64     `json:"size"`
+	SHA256        string    `json:"sha256"`
+	CreatedAt     time.Time `json:"created_at"`
+	InstantUpload bool      `json:"instant_upload,omitempty"`
 }
 
 func (s *UploadFileService) UploadFile(ctx context.Context, input UploadFileInput) (*UploadFileOutput, error) {
@@ -192,10 +193,16 @@ type UpdateFileContentService struct {
 	objects     ObjectStorage
 	maxTextSize int64
 	metaCache   *cache.FileMetadataCache
+	quotaGuard  *concurrency.QuotaGuard
 }
 
 func (s *UpdateFileContentService) WithCache(metaCache *cache.FileMetadataCache) *UpdateFileContentService {
 	s.metaCache = metaCache
+	return s
+}
+
+func (s *UpdateFileContentService) WithQuotaGuard(quotaGuard *concurrency.QuotaGuard) *UpdateFileContentService {
+	s.quotaGuard = quotaGuard
 	return s
 }
 
@@ -294,6 +301,9 @@ func (s *UpdateFileContentService) UpdateFileContent(ctx context.Context, input 
 		_ = s.objects.Delete(context.WithoutCancel(ctx), storageKey)
 	}
 
+	if s.quotaGuard != nil {
+		_ = s.quotaGuard.Evict(ctx, input.UserID)
+	}
 	s.metaCache.Evict(ctx, logical.ID)
 	return &UpdateFileContentOutput{
 		ID:        logical.ID,

@@ -13,7 +13,7 @@ import (
 func RequireHTTPS(enabled bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if !enabled || c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") ||
-			c.Request.URL.Path == "/livez" || c.Request.URL.Path == "/readyz" {
+			c.Request.URL.Path == "/livez" || c.Request.URL.Path == "/readyz" || c.Request.URL.Path == "/metrics" {
 			c.Next()
 			return
 		}
@@ -42,8 +42,8 @@ func CORS(allowedOrigins []string) gin.HandlerFunc {
 		c.Header("Access-Control-Allow-Origin", origin)
 		c.Header("Access-Control-Allow-Credentials", "true")
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match, X-Upload-Size")
-		c.Header("Access-Control-Expose-Headers", "ETag, X-File-SHA256, Retry-After")
+		c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match, X-Upload-Size, X-Trace-Id, X-Request-Id")
+		c.Header("Access-Control-Expose-Headers", "ETag, X-File-SHA256, Retry-After, X-Trace-Id")
 		c.Header("Access-Control-Max-Age", "600")
 		if c.Request.Method == http.MethodOptions {
 			c.Status(http.StatusNoContent)

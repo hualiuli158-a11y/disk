@@ -40,7 +40,7 @@ type RootFolderCache struct {
 
 func NewRootFolderCache(redisClient redis.UniversalClient) *RootFolderCache {
 	return &RootFolderCache{
-		redis: redisClient,
+		redis: normalizeRedisClient(redisClient),
 		l1:    make(map[uint64]rootL1Entry),
 	}
 }

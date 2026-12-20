@@ -1,7 +1,7 @@
 services:
   prometheus:
     image: prom/prometheus:v2.54.1
-    container_name: disk-java-prometheus
+    container_name: disk-prometheus
     ports:
       - "9090:9090"
     volumes:
@@ -11,7 +11,7 @@ services:
 
   grafana:
     image: grafana/grafana:11.2.2
-    container_name: disk-java-grafana
+    container_name: disk-grafana
     ports:
       - "3000:3000"
     environment:

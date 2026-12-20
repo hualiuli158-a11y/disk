@@ -1,7 +1,7 @@
 services:
   mysql:
     image: mysql:8.0
-    container_name: disk-java-mysql
+    container_name: disk-mysql
     environment:
       MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-root123456}
       MYSQL_DATABASE: ${DB_NAME:-disk}
@@ -10,25 +10,39 @@ services:
       - "3306:3306"
     volumes:
       - mysql_data:/var/lib/mysql
-      - ../disk-core/src/main/resources/db/migration:/docker-entrypoint-initdb.d:ro
     command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
 
   redis:
     image: redis:7.2-alpine
-    container_name: disk-java-redis
+    container_name: disk-redis
     ports:
       - "6379:6379"
     command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   rabbitmq:
     image: rabbitmq:3.13-management-alpine
-    container_name: disk-java-rabbitmq
+    container_name: disk-rabbitmq
     ports:
       - "5672:5672"
       - "15672:15672"
     environment:
-      RABBITMQ_DEFAULT_USER: disk
-      RABBITMQ_DEFAULT_PASS: disk123456
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
 volumes:
   mysql_data:

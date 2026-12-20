@@ -19,10 +19,10 @@ import (
 	"disk/internal/concurrency"
 	"disk/internal/database"
 	"disk/internal/handler"
+	"disk/internal/middleware"
 	"disk/internal/mq"
 	"disk/internal/observability"
 	"disk/internal/outbox"
-	"disk/internal/middleware"
 	"disk/internal/repository"
 	"disk/internal/router"
 	"disk/internal/service"
@@ -69,9 +69,17 @@ func New() (*App, error) {
 		return nil, fmt.Errorf("get sql database: %w", err)
 	}
 	var storageCloser io.Closer
+	var redisCloser io.Closer
+	var rabbitCloser io.Closer
 	cleanup := true
 	defer func() {
 		if cleanup {
+			if rabbitCloser != nil {
+				_ = rabbitCloser.Close()
+			}
+			if redisCloser != nil {
+				_ = redisCloser.Close()
+			}
 			if storageCloser != nil {
 				_ = storageCloser.Close()
 			}
@@ -92,19 +100,20 @@ func New() (*App, error) {
 	outboxRepository := repository.NewOutboxRepository(db)
 
 	metrics := observability.Default()
-	var redisClient *redis.Client
+	var redisClient redis.UniversalClient
 	if config.Redis.Addr != "" {
-		redisClient = redis.NewClient(&redis.Options{
+		rawRedis := redis.NewClient(&redis.Options{
 			Addr:     config.Redis.Addr,
 			Password: config.Redis.Password,
 			DB:       config.Redis.DB,
 		})
 		pingCtx, cancelPing := context.WithTimeout(context.Background(), 2*time.Second)
-		if pingErr := redisClient.Ping(pingCtx).Err(); pingErr != nil {
+		if pingErr := rawRedis.Ping(pingCtx).Err(); pingErr != nil {
 			baseLogger.Errorf("redis %s unavailable at startup, degrading to local guards: %v", config.Redis.Addr, pingErr)
-			_ = redisClient.Close()
-			redisClient = nil
+			_ = rawRedis.Close()
 		} else {
+			redisClient = rawRedis
+			redisCloser = rawRedis
 			baseLogger.Infof("redis connected: %s (db=%d)", config.Redis.Addr, config.Redis.DB)
 		}
 		cancelPing()
@@ -126,6 +135,7 @@ func New() (*App, error) {
 			baseLogger.Errorf("rabbitmq unavailable at startup, outbox relay will delete directly: %v", mqErr)
 		} else {
 			rabbitClient = rc
+			rabbitCloser = rc
 			baseLogger.Info("rabbitmq connected for async storage cleanup")
 		}
 	}
@@ -158,17 +168,18 @@ func New() (*App, error) {
 	deleteFolderService := service.NewDeleteFolderService(trashRepository)
 	moveFolderService := service.NewMoveFolderService(foldersRepository)
 	folderContentsService := service.NewFolderContentsService(foldersRepository)
+	folderPathsService := service.NewFolderPathsService(foldersRepository)
 	uploadFileService := service.NewUploadFileService(filesRepository, objectStorage, config.Upload.MaxFileBytes).WithGovernance(quotaGuard, outboxRepository, metrics)
 	instantUploadService := service.NewInstantUploadService(filesRepository, objectStorage, redisClient, quotaGuard, metrics)
 	listFilesService := service.NewListFilesService(filesRepository)
 	downloadFileService := service.NewDownloadFileService(filesRepository, objectStorage).WithCache(metaCache)
-	updateFileContentService := service.NewUpdateFileContentService(filesRepository, objectStorage, service.DefaultMaxEditableTextSize).WithCache(metaCache)
-	fileVersionService := service.NewFileVersionService(filesRepository, objectStorage).WithCache(metaCache)
+	updateFileContentService := service.NewUpdateFileContentService(filesRepository, objectStorage, service.DefaultMaxEditableTextSize).WithCache(metaCache).WithQuotaGuard(quotaGuard)
+	fileVersionService := service.NewFileVersionService(filesRepository, objectStorage).WithCache(metaCache).WithQuotaGuard(quotaGuard)
 	deleteFileService := service.NewDeleteFileService(trashRepository).WithCache(metaCache)
 	renameFileService := service.NewRenameFileService(filesRepository).WithCache(metaCache)
 	moveFileService := service.NewMoveFileService(filesRepository).WithCache(metaCache)
 	searchService := service.NewSearchService(searchRepository)
-	trashService := service.NewTrashService(trashRepository, objectStorage).WithAsyncOutbox(rabbitClient != nil).WithDistributedLock(distributedLock)
+	trashService := service.NewTrashService(trashRepository, objectStorage).WithAsyncOutbox(true).WithDistributedLock(distributedLock).WithQuotaGuard(quotaGuard)
 	orphanCleanupService := service.NewOrphanCleanupService(
 		cleanupRepository,
 		objectStorage,
@@ -177,26 +188,27 @@ func New() (*App, error) {
 	).WithDistributedLock(distributedLock, "disk:job:lock:orphan_sweep", 10*time.Minute)
 
 	handlers := router.Handlers{
-		Login:             handler.NewLoginHandler(loginService, baseLogger, loginAttempts),
-		Register:          handler.NewRegisterHandler(registerService, baseLogger),
-		Profile:           handler.NewProfileHandler(profileService, baseLogger),
-		Quota:             handler.NewQuotaHandler(quotaService, baseLogger),
-		Folders:           handler.NewChildFoldersCreateHandler(foldersService, baseLogger),
-		ListFolders:       handler.NewListFoldersHandler(listFoldersService, baseLogger),
-		Rename:            handler.NewRenameFolderHandler(renameFolderService, baseLogger),
-		Children:          handler.NewListFolderChildrenHandler(listFolderChildrenService, baseLogger),
-		Delete:            handler.NewDeleteFolderHandler(deleteFolderService, baseLogger),
-		Move:              handler.NewMoveFolderHandler(moveFolderService, baseLogger),
-		Contents:          handler.NewFolderContentsHandler(folderContentsService, baseLogger),
-		UploadFile:        handler.NewUploadFileHandler(uploadFileService, quotaService, config.Upload, baseLogger).WithQuotaGuard(quotaGuard),
-		ListFiles:         handler.NewListFilesHandler(listFilesService, baseLogger),
-		DownloadFile:      handler.NewDownloadFileHandler(downloadFileService, baseLogger),
-		UpdateFileContent: handler.NewUpdateFileContentHandler(updateFileContentService, baseLogger),
-		FileVersions:      handler.NewFileVersionHandler(fileVersionService, baseLogger),
-		DeleteFile:        handler.NewDeleteFileHandler(deleteFileService, baseLogger),
-		RenameFile:        handler.NewRenameFileHandler(renameFileService, baseLogger),
-		MoveFile:          handler.NewMoveFileHandler(moveFileService, baseLogger),
-		Search:            handler.NewSearchHandler(searchService, baseLogger),
+		Login:                  handler.NewLoginHandler(loginService, baseLogger, loginAttempts),
+		Register:               handler.NewRegisterHandler(registerService, baseLogger),
+		Profile:                handler.NewProfileHandler(profileService, baseLogger),
+		Quota:                  handler.NewQuotaHandler(quotaService, baseLogger),
+		Folders:                handler.NewChildFoldersCreateHandler(foldersService, baseLogger),
+		ListFolders:            handler.NewListFoldersHandler(listFoldersService, baseLogger),
+		Rename:                 handler.NewRenameFolderHandler(renameFolderService, baseLogger),
+		Children:               handler.NewListFolderChildrenHandler(listFolderChildrenService, baseLogger),
+		Delete:                 handler.NewDeleteFolderHandler(deleteFolderService, baseLogger),
+		Move:                   handler.NewMoveFolderHandler(moveFolderService, baseLogger),
+		Contents:               handler.NewFolderContentsHandler(folderContentsService, baseLogger),
+		FolderPaths:            handler.NewFolderPathsHandler(folderPathsService, baseLogger),
+		UploadFile:             handler.NewUploadFileHandler(uploadFileService, quotaService, config.Upload, baseLogger).WithQuotaGuard(quotaGuard),
+		ListFiles:              handler.NewListFilesHandler(listFilesService, baseLogger),
+		DownloadFile:           handler.NewDownloadFileHandler(downloadFileService, baseLogger),
+		UpdateFileContent:      handler.NewUpdateFileContentHandler(updateFileContentService, baseLogger),
+		FileVersions:           handler.NewFileVersionHandler(fileVersionService, baseLogger),
+		DeleteFile:             handler.NewDeleteFileHandler(deleteFileService, baseLogger),
+		RenameFile:             handler.NewRenameFileHandler(renameFileService, baseLogger),
+		MoveFile:               handler.NewMoveFileHandler(moveFileService, baseLogger),
+		Search:                 handler.NewSearchHandler(searchService, baseLogger),
 		Trash:                  handler.NewTrashHandler(trashService, baseLogger),
 		InstantUpload:          handler.NewInstantUploadHandler(instantUploadService, baseLogger),
 		UploadConcurrencyGuard: uploadConcurrencyGuard,
@@ -296,8 +308,8 @@ func New() (*App, error) {
 		cleanupCancel: cleanupCancel,
 		cleanupDone:   cleanupDone,
 		storageCloser: storageCloser,
-		redisCloser:   redisClient,
-		rabbitCloser:  rabbitClient,
+		redisCloser:   redisCloser,
+		rabbitCloser:  rabbitCloser,
 		logger:        baseLogger,
 	}, nil
 }

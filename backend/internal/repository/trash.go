@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"disk/internal/database"
 	"disk/internal/model"
 
 	"gorm.io/gorm"
@@ -235,74 +236,77 @@ func (r *TrashRepository) RestoreTrash(ctx context.Context, userID uint64, trash
 // PermanentlyDeleteTrash 永久删除回收站资源，并返回不再被引用、需要从对象存储删除的存储键。
 func (r *TrashRepository) PermanentlyDeleteTrash(ctx context.Context, userID uint64, trashID uint64) ([]string, error) {
 	storageKeys := make([]string, 0)
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockTrashUser(tx, userID); err != nil {
-			return err
-		}
-		entry, err := findTrashEntryForUpdate(tx, userID, trashID)
-		if err != nil {
-			return err
-		}
+	err := database.WithDeadlockRetry(ctx, database.DefaultDeadlockMaxAttempts, func() error {
+		storageKeys = storageKeys[:0]
+		return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := lockTrashUser(tx, userID); err != nil {
+				return err
+			}
+			entry, err := findTrashEntryForUpdate(tx, userID, trashID)
+			if err != nil {
+				return err
+			}
 
-		switch entry.ResourceType {
-		case model.TrashResourceFile:
-			var file model.File
-			if err := tx.Unscoped().Where("id = ? AND user_id = ?", entry.ResourceID, userID).First(&file).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return ErrTrashNotFound
+			switch entry.ResourceType {
+			case model.TrashResourceFile:
+				var file model.File
+				if err := tx.Unscoped().Where("id = ? AND user_id = ?", entry.ResourceID, userID).First(&file).Error; err != nil {
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						return ErrTrashNotFound
+					}
+					return err
 				}
-				return err
-			}
-			keys, err := permanentlyDeleteFiles(tx, userID, []model.File{file})
-			if err != nil {
-				return err
-			}
-			storageKeys = append(storageKeys, keys...)
-		case model.TrashResourceFolder:
-			nodes, err := allFolderTreeNodes(tx, userID, entry.ResourceID)
-			if err != nil {
-				return err
-			}
-			folderIDs := make([]uint64, 0, len(nodes))
-			for _, node := range nodes {
-				folderIDs = append(folderIDs, node.ID)
-			}
-			var files []model.File
-			if err := tx.Unscoped().Where("user_id = ? AND folder_id IN ?", userID, folderIDs).Find(&files).Error; err != nil {
-				return fmt.Errorf("find files for permanent folder delete: %w", err)
-			}
-			keys, err := permanentlyDeleteFiles(tx, userID, files)
-			if err != nil {
-				return err
-			}
-			storageKeys = append(storageKeys, keys...)
-
-			fileIDs := make([]uint64, 0, len(files))
-			for _, file := range files {
-				fileIDs = append(fileIDs, file.ID)
-			}
-			query := tx.Where("user_id = ? AND resource_type = ? AND resource_id IN ?", userID, model.TrashResourceFolder, folderIDs)
-			if len(fileIDs) > 0 {
-				query = query.Or("user_id = ? AND resource_type = ? AND resource_id IN ?", userID, model.TrashResourceFile, fileIDs)
-			}
-			if err := query.Delete(&model.TrashEntry{}).Error; err != nil {
-				return fmt.Errorf("delete nested trash entries: %w", err)
-			}
-
-			sort.Slice(nodes, func(i, j int) bool { return nodes[i].Depth > nodes[j].Depth })
-			for _, node := range nodes {
-				if err := tx.Unscoped().Where("id = ?", node.ID).Delete(&model.Folder{}).Error; err != nil {
-					return fmt.Errorf("permanently delete folder %d: %w", node.ID, err)
+				keys, err := permanentlyDeleteFiles(tx, userID, []model.File{file})
+				if err != nil {
+					return err
 				}
-			}
-		default:
-			return ErrTrashNotFound
-		}
+				storageKeys = append(storageKeys, keys...)
+			case model.TrashResourceFolder:
+				nodes, err := allFolderTreeNodes(tx, userID, entry.ResourceID)
+				if err != nil {
+					return err
+				}
+				folderIDs := make([]uint64, 0, len(nodes))
+				for _, node := range nodes {
+					folderIDs = append(folderIDs, node.ID)
+				}
+				var files []model.File
+				if err := tx.Unscoped().Where("user_id = ? AND folder_id IN ?", userID, folderIDs).Find(&files).Error; err != nil {
+					return fmt.Errorf("find files for permanent folder delete: %w", err)
+				}
+				keys, err := permanentlyDeleteFiles(tx, userID, files)
+				if err != nil {
+					return err
+				}
+				storageKeys = append(storageKeys, keys...)
 
-		if err := tx.Where("id = ?", entry.ID).Delete(&model.TrashEntry{}).Error; err != nil {
-			return fmt.Errorf("delete trash entry %d: %w", entry.ID, err)
-		}
-		return nil
+				fileIDs := make([]uint64, 0, len(files))
+				for _, file := range files {
+					fileIDs = append(fileIDs, file.ID)
+				}
+				query := tx.Where("user_id = ? AND resource_type = ? AND resource_id IN ?", userID, model.TrashResourceFolder, folderIDs)
+				if len(fileIDs) > 0 {
+					query = query.Or("user_id = ? AND resource_type = ? AND resource_id IN ?", userID, model.TrashResourceFile, fileIDs)
+				}
+				if err := query.Delete(&model.TrashEntry{}).Error; err != nil {
+					return fmt.Errorf("delete nested trash entries: %w", err)
+				}
+
+				sort.Slice(nodes, func(i, j int) bool { return nodes[i].Depth > nodes[j].Depth })
+				for _, node := range nodes {
+					if err := tx.Unscoped().Where("id = ?", node.ID).Delete(&model.Folder{}).Error; err != nil {
+						return fmt.Errorf("permanently delete folder %d: %w", node.ID, err)
+					}
+				}
+			default:
+				return ErrTrashNotFound
+			}
+
+			if err := tx.Where("id = ?", entry.ID).Delete(&model.TrashEntry{}).Error; err != nil {
+				return fmt.Errorf("delete trash entry %d: %w", entry.ID, err)
+			}
+			return nil
+		})
 	})
 	return storageKeys, err
 }
@@ -413,16 +417,28 @@ func permanentlyDeleteFiles(tx *gorm.DB, userID uint64, files []model.File) ([]s
 		return nil, nil
 	}
 	fileIDs := make([]uint64, 0, len(files))
-	physicalIDs := make(map[uint64]struct{})
-	var quota int64
+	physicalCount := make(map[uint64]int64, len(files))
+	uniquePhysicalIDs := make([]uint64, 0, len(files))
 	for i := range files {
-		var physical model.PhysicalFile
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", files[i].PhysicalFileID).First(&physical).Error; err != nil {
-			return nil, fmt.Errorf("find physical file %d for permanent delete: %w", files[i].PhysicalFileID, err)
-		}
 		fileIDs = append(fileIDs, files[i].ID)
-		physicalIDs[physical.ID] = struct{}{}
-		quota += physical.Size
+		pid := files[i].PhysicalFileID
+		if _, seen := physicalCount[pid]; !seen {
+			uniquePhysicalIDs = append(uniquePhysicalIDs, pid)
+		}
+		physicalCount[pid]++
+	}
+	// 按升序锁定物理文件记录，避免并发彻底删除多文件时交叉加锁引发死锁
+	sort.Slice(uniquePhysicalIDs, func(i, j int) bool { return uniquePhysicalIDs[i] < uniquePhysicalIDs[j] })
+
+	physicalByID := make(map[uint64]model.PhysicalFile, len(uniquePhysicalIDs))
+	var quota int64
+	for _, pid := range uniquePhysicalIDs {
+		var physical model.PhysicalFile
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", pid).First(&physical).Error; err != nil {
+			return nil, fmt.Errorf("find physical file %d for permanent delete: %w", pid, err)
+		}
+		physicalByID[pid] = physical
+		quota += physical.Size * physicalCount[pid]
 	}
 	if err := tx.Unscoped().Where("id IN ?", fileIDs).Delete(&model.File{}).Error; err != nil {
 		return nil, fmt.Errorf("permanently delete logical files: %w", err)
@@ -432,8 +448,9 @@ func permanentlyDeleteFiles(tx *gorm.DB, userID uint64, files []model.File) ([]s
 		return nil, fmt.Errorf("decrease quota after permanent delete: %w", err)
 	}
 
+	now := time.Now()
 	keys := make([]string, 0)
-	for physicalID := range physicalIDs {
+	for _, physicalID := range uniquePhysicalIDs {
 		var references int64
 		if err := tx.Unscoped().Model(&model.File{}).Where("physical_file_id = ?", physicalID).Count(&references).Error; err != nil {
 			return nil, err
@@ -441,14 +458,18 @@ func permanentlyDeleteFiles(tx *gorm.DB, userID uint64, files []model.File) ([]s
 		if references > 0 {
 			continue
 		}
-		var physical model.PhysicalFile
-		if err := tx.Where("id = ?", physicalID).First(&physical).Error; err != nil {
+		var versionReferences int64
+		if err := tx.Model(&model.FileVersion{}).Where("physical_file_id = ?", physicalID).Count(&versionReferences).Error; err != nil {
 			return nil, err
 		}
+		if versionReferences > 0 {
+			continue
+		}
+		physical := physicalByID[physicalID]
 		if err := tx.Delete(&physical).Error; err != nil {
 			return nil, err
 		}
-		if err := WriteStorageCleanupEventTx(tx, physical.StorageKey, "trash_permanent_delete", time.Now()); err != nil {
+		if err := WriteStorageCleanupEventTx(tx, physical.StorageKey, "trash_permanent_delete", now); err != nil {
 			return nil, fmt.Errorf("write outbox cleanup event for %s: %w", physical.StorageKey, err)
 		}
 		keys = append(keys, physical.StorageKey)

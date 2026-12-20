@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
@@ -12,6 +13,17 @@ import (
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/singleflight"
 )
+
+func normalizeRedisClient(client redis.UniversalClient) redis.UniversalClient {
+	if client == nil {
+		return nil
+	}
+	v := reflect.ValueOf(client)
+	if v.Kind() == reflect.Ptr && v.IsNil() {
+		return nil
+	}
+	return client
+}
 
 const (
 	defaultL1MaxEntries = 10000
@@ -52,7 +64,7 @@ type FileMetadataCache struct {
 
 func NewFileMetadataCache(redisClient redis.UniversalClient, metrics *observability.DiskMetrics) *FileMetadataCache {
 	return &FileMetadataCache{
-		redis:   redisClient,
+		redis:   normalizeRedisClient(redisClient),
 		metrics: metrics,
 		l1TTL:   defaultL1TTL,
 		l2TTL:   defaultL2TTL,
@@ -61,11 +73,7 @@ func NewFileMetadataCache(redisClient redis.UniversalClient, metrics *observabil
 	}
 }
 
-func (c *FileMetadataCache) GetOrLoad(
-	ctx context.Context,
-	fileID uint64,
-	loader func(ctx context.Context) (*FileDownloadMeta, error),
-) (*FileDownloadMeta, error) {
+func (c *FileMetadataCache) GetOrLoad(ctx context.Context, fileID uint64, loader func(ctx context.Context) (*FileDownloadMeta, error)) (*FileDownloadMeta, error) {
 	if c == nil {
 		return loader(ctx)
 	}

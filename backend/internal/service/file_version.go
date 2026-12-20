@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"disk/internal/cache"
+	"disk/internal/concurrency"
 	"disk/internal/repository"
 )
 
@@ -23,13 +24,19 @@ type FileVersionItem struct {
 }
 
 type FileVersionService struct {
-	files     FileVersionRepository
-	objects   ObjectStorage
-	metaCache *cache.FileMetadataCache
+	files      FileVersionRepository
+	objects    ObjectStorage
+	metaCache  *cache.FileMetadataCache
+	quotaGuard *concurrency.QuotaGuard
 }
 
 func (s *FileVersionService) WithCache(metaCache *cache.FileMetadataCache) *FileVersionService {
 	s.metaCache = metaCache
+	return s
+}
+
+func (s *FileVersionService) WithQuotaGuard(quotaGuard *concurrency.QuotaGuard) *FileVersionService {
+	s.quotaGuard = quotaGuard
 	return s
 }
 
@@ -125,6 +132,9 @@ func (s *FileVersionService) RestoreFileVersion(ctx context.Context, userID uint
 	}
 	if file == nil || version == nil {
 		return nil, ErrFileVersionNotFound
+	}
+	if s.quotaGuard != nil {
+		_ = s.quotaGuard.Evict(ctx, userID)
 	}
 	s.metaCache.Evict(ctx, file.ID)
 	return &UpdateFileContentOutput{

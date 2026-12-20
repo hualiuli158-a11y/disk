@@ -43,3 +43,7 @@ type FolderContentsRepository interface {
 		sortOrder string,
 	) (*model.Folder, []model.ContentItem, int64, error)
 }
+
+type FolderPathsRepository interface {
+	ResolveFolderPaths(ctx context.Context, userID uint64, folderIDs []uint64) (map[string]string, error)
+}
