@@ -65,7 +65,11 @@ func (r *FilesRepository) CreateInstantFile(
 
 	err := database.WithDeadlockRetry(ctx, database.DefaultDeadlockMaxAttempts, func() error {
 		return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			// 1. 先排他锁 physical_files 行，与物理回收路径串行化
+			// 与普通上传、目录删除保持一致，先锁用户，再检查目录和物理对象。
+			if err := lockMutationUser(tx, userID); err != nil {
+				return err
+			}
+			physical = model.PhysicalFile{}
 			if err := tx.
 				Clauses(clause.Locking{Strength: "UPDATE"}).
 				Where("sha256 = ?", sha256Value).

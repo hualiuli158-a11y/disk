@@ -25,7 +25,7 @@ type FolderChildrenRepository interface {
 }
 
 type DeleteFolderRepository interface {
-	TrashFolder(ctx context.Context, userID uint64, folderID uint64, trashedAt time.Time, expiresAt time.Time) error
+	TrashFolder(ctx context.Context, userID uint64, folderID uint64, trashedAt time.Time, expiresAt time.Time) ([]uint64, error)
 }
 
 type MoveFolderRepository interface {

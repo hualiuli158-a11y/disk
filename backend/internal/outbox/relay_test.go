@@ -44,8 +44,8 @@ func (p *stubPublisher) PublishStorageCleanup(_ context.Context, msg mq.StorageC
 func TestRelayOnce_DispatchesAndMarksRetryOnFailure(t *testing.T) {
 	store := &stubOutboxStore{
 		events: []model.OutboxEvent{
-			{ID: 1, EventID: "e1", Payload: `{"storage_key":"objects/ok","reason":"trash"}`},
-			{ID: 2, EventID: "e2", Payload: `{"storage_key":"objects/bad","reason":"trash"}`},
+			{ID: 1, EventID: "e1", EventType: model.OutboxEventTypeStorageCleanup, Payload: `{"storage_key":"objects/ok","reason":"trash"}`},
+			{ID: 2, EventID: "e2", EventType: model.OutboxEventTypeStorageCleanup, Payload: `{"storage_key":"objects/bad","reason":"trash"}`},
 		},
 	}
 	pub := &stubPublisher{failKey: "objects/bad"}
@@ -63,5 +63,20 @@ func TestRelayOnce_DispatchesAndMarksRetryOnFailure(t *testing.T) {
 	}
 	if len(store.retryIDs) != 1 || store.retryIDs[0] != 2 {
 		t.Fatalf("expected event 2 marked retry, got %v", store.retryIDs)
+	}
+}
+
+func TestRelayValidatesPayloadAndLeavesForeignEventsAlone(t *testing.T) {
+	const kind = model.OutboxEventTypeStorageCleanup
+	store := &stubOutboxStore{events: []model.OutboxEvent{
+		{ID: 1, EventType: "DELETE_STORAGE_OBJECT", EventID: "j", Payload: `{"storageKey":"blobs/x"}`},
+		{ID: 2, EventType: kind, EventID: "b", Payload: "{}"},
+		{ID: 3, EventType: kind, EventID: "c", Payload: `{"storageKey":"objects/c"}`},
+		{ID: 4, EventType: kind, EventID: "d", Payload: `{"storageKey":"a","storage_key":"b"}`},
+	}}
+	pub := &stubPublisher{}
+	sent, failed, err := NewRelay(store, pub, nil, 10).RelayOnce(context.Background())
+	if err != nil || sent != 1 || failed != 2 || len(store.sentIDs) != 1 || store.sentIDs[0] != 3 || len(pub.msgs) != 1 || pub.msgs[0].StorageKey != "objects/c" {
+		t.Fatalf("sent=%v failed=%v store=%+v err=%v", sent, failed, store, err)
 	}
 }

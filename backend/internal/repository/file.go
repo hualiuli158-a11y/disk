@@ -262,6 +262,14 @@ func (r *FilesRepository) ReplaceFileContent(
 // createEditCheckpoint runs under the owning file's transaction lock.
 // Autosaves never call it; repeated manual saves of the same snapshot are idempotent.
 func createEditCheckpoint(tx *gorm.DB, fileID, physicalID uint64, createdAt time.Time) error {
+	if err := appendCheckpoint(tx, fileID, physicalID, createdAt); err != nil {
+		return err
+	}
+	return pruneFileVersions(tx, fileID, retainedVersionsPerFile)
+}
+
+// Restore may still reference the oldest version. Prune only after its restore record exists.
+func appendCheckpoint(tx *gorm.DB, fileID, physicalID uint64, createdAt time.Time) error {
 	var latest model.FileVersion
 	err := tx.Where("file_id = ?", fileID).Order("created_at DESC, id DESC").First(&latest).Error
 	if err == nil && latest.PhysicalFileID == physicalID {
@@ -273,7 +281,7 @@ func createEditCheckpoint(tx *gorm.DB, fileID, physicalID uint64, createdAt time
 	if err := tx.Create(&model.FileVersion{FileID: fileID, PhysicalFileID: physicalID, Source: "edit", CreatedAt: createdAt}).Error; err != nil {
 		return fmt.Errorf("create manual checkpoint for file %d: %w", fileID, err)
 	}
-	return pruneFileVersions(tx, fileID, retainedVersionsPerFile)
+	return nil
 }
 
 // ListFileVersions 返回文件的历史快照，标注与当前内容一致的最新快照。
@@ -395,6 +403,9 @@ func (r *FilesRepository) RestoreFileVersion(ctx context.Context, userID uint64,
 					return ErrUserNotFound
 				}
 			}
+			if err := appendCheckpoint(tx, fileID, current.ID, updatedAt); err != nil {
+				return err
+			}
 			restored = model.FileVersion{FileID: fileID, PhysicalFileID: target.PhysicalFileID, Source: "restore", RestoredFromVersionID: &target.ID, CreatedAt: updatedAt}
 			if err := tx.Create(&restored).Error; err != nil {
 				return fmt.Errorf("record restored version for file %d: %w", fileID, err)
@@ -460,6 +471,32 @@ func (r *FilesRepository) ListFiles(ctx context.Context, userID uint64, folderID
 	}
 
 	return files, nil
+}
+
+// FindDownloadState 始终从数据库确认归属、有效状态和当前物理引用。跨节点缓存不能决定可见性。
+func (r *FilesRepository) FindDownloadState(ctx context.Context, userID, fileID uint64) (*model.File, error) {
+	var file model.File
+	err := r.db.WithContext(ctx).Select("id", "user_id", "folder_id", "name", "physical_file_id", "updated_at").
+		Where("id = ? AND user_id = ? AND deletion_key = ''", fileID, userID).First(&file).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrFileNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &file, nil
+}
+
+func (r *FilesRepository) FindDownloadPhysical(ctx context.Context, id uint64) (*model.PhysicalFile, error) {
+	var physical model.PhysicalFile
+	err := r.db.WithContext(ctx).First(&physical, id).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrFileNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &physical, nil
 }
 
 // FindFileForDownload 查询当前用户可下载的逻辑文件及其物理存储信息。

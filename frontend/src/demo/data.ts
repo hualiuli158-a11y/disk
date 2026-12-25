@@ -179,8 +179,9 @@ export function createDemoApi(): BackendApi {
   };
   const folderChildren = (id: number) => [...folders.values()].filter(folder => folder.parent_id === id && alive(folder.id)).map(copyFolder);
   const writeVersion = (file: DemoFile, blob: Blob, source: FileVersion['source'], restoredFrom?: number) => {
-    const version: DemoVersion = { id: nextVersion++, blob, sha256: sha(), createdAt: now(), source, restoredFrom };
+    const version: DemoVersion = { id: nextVersion++, blob, sha256: blob === file.blob && file.item.sha256 ? file.item.sha256 : sha(), createdAt: now(), source, restoredFrom };
     file.versions.push(version);
+    if (file.versions.length > 50) file.versions.shift();
     file.blob = blob;
     file.item.size = blob.size;
     file.item.sha256 = version.sha256;
@@ -377,7 +378,7 @@ export function createDemoApi(): BackendApi {
         file.item.updated_at = now();
       }
       if (createVersion && content !== latestContent) {
-        file.versions.push({ id: nextVersion++, blob: file.blob, sha256: file.item.sha256!, createdAt: now(), source: 'edit' });
+        writeVersion(file, file.blob, 'edit');
       }
       return saved(file);
     },
@@ -396,6 +397,8 @@ export function createDemoApi(): BackendApi {
       assertVersion(file, expectedSHA256);
       const version = file.versions.find(entry => entry.id === versionId);
       if (!version) return fail('版本不存在');
+      if (version.blob === file.blob) return saved(file);
+      if (file.versions.at(-1)?.blob !== file.blob) writeVersion(file, file.blob, 'edit');
       writeVersion(file, version.blob, 'restore', versionId);
       return saved(file);
     },
@@ -414,8 +417,25 @@ export function createDemoApi(): BackendApi {
     permanentlyDelete: async id => {
       const entry = trash.get(id);
       if (!entry) return fail('回收站项目不存在');
-      if (entry.type === 'folder') folders.delete(entry.resource_id);
-      else files.delete(entry.resource_id);
+      if (entry.type === 'folder') {
+        // Keep separately trashed descendants recoverable, including their own subtrees.
+        const removed = new Set([entry.resource_id]);
+        for (const parent of removed) {
+          for (const folder of folders.values()) {
+            if (folder.parent_id === parent && !trashedFolders.has(folder.id)) removed.add(folder.id);
+          }
+        }
+        for (const [fileId, file] of files) {
+          if (file.item.parent_id != null && removed.has(file.item.parent_id) && !trashedFiles.has(fileId)) {
+            files.delete(fileId);
+          }
+        }
+        for (const folderId of removed) folders.delete(folderId);
+        trashedFolders.delete(entry.resource_id);
+      } else {
+        files.delete(entry.resource_id);
+        trashedFiles.delete(entry.resource_id);
+      }
       trash.delete(id);
     },
   };

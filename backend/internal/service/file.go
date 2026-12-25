@@ -434,7 +434,7 @@ type DownloadFileOutput struct {
 	Content   io.ReadCloser
 }
 
-// GetDownloadMeta 先走 L1/L2 二级缓存获取下载元数据，便于在打开对象流之前完成 ETag 304 协商。
+// GetDownloadMeta 先核实文件状态，再复用物理对象元数据。
 func (s *DownloadFileService) GetDownloadMeta(ctx context.Context, userID uint64, fileID uint64) (*cache.FileDownloadMeta, error) {
 	if userID == 0 {
 		return nil, ErrFolderUserNotFound
@@ -442,34 +442,45 @@ func (s *DownloadFileService) GetDownloadMeta(ctx context.Context, userID uint64
 	if fileID == 0 {
 		return nil, ErrFileNotFound
 	}
-	meta, err := s.metaCache.GetOrLoad(ctx, fileID, func(loadCtx context.Context) (*cache.FileDownloadMeta, error) {
-		file, err := s.files.FindFileForDownload(loadCtx, userID, fileID)
-		switch {
-		case errors.Is(err, repository.ErrFileNotFound):
-			return nil, ErrFileNotFound
-		case err != nil:
-			return nil, err
-		}
-		if file == nil || file.PhysicalFile.StorageKey == "" {
-			return nil, ErrFileNotFound
-		}
-		return &cache.FileDownloadMeta{
-			FileID:     file.ID,
-			UserID:     userID,
-			FolderID:   file.FolderID,
-			Name:       file.Name,
-			Size:       file.PhysicalFile.Size,
-			SHA256:     file.PhysicalFile.SHA256,
-			StorageKey: file.PhysicalFile.StorageKey,
-			UpdatedAt:  file.UpdatedAt,
-		}, nil
-	})
+	file, err := s.files.FindDownloadState(ctx, userID, fileID)
+	if errors.Is(err, repository.ErrFileNotFound) {
+		return nil, ErrFileNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
-	if meta == nil || meta.UserID != userID {
+	if file == nil {
 		return nil, ErrFileNotFound
 	}
+	load := func(loadCtx context.Context) (*cache.FileDownloadMeta, error) {
+		physical, e := s.files.FindDownloadPhysical(loadCtx, file.PhysicalFileID)
+		if errors.Is(e, repository.ErrFileNotFound) {
+			return nil, ErrFileNotFound
+		}
+		if e != nil {
+			return nil, e
+		}
+		if physical == nil || physical.StorageKey == "" {
+			return nil, ErrFileNotFound
+		}
+		return &cache.FileDownloadMeta{FileID: fileID, UserID: userID, PhysicalID: file.PhysicalFileID,
+			Size: physical.Size, SHA256: physical.SHA256, StorageKey: physical.StorageKey}, nil
+	}
+	meta, err := s.metaCache.GetOrLoad(ctx, fileID, load)
+	if err != nil {
+		return nil, err
+	}
+	// 跨节点失效延迟或旧读回填时，不能让旧内容参与 ETag 协商。
+	if meta == nil || meta.UserID != userID || meta.PhysicalID != file.PhysicalFileID {
+		s.metaCache.Evict(ctx, fileID)
+		meta, err = load(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	meta.FolderID = file.FolderID
+	meta.Name = file.Name
+	meta.UpdatedAt = file.UpdatedAt
 	return meta, nil
 }
 

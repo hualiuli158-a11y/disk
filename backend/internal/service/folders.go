@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"disk/internal/cache"
 	"disk/internal/repository"
 )
 
@@ -249,12 +250,18 @@ func (s *ListFolderChildrenService) ListChildren(ctx context.Context, input List
 }
 
 type DeleteFolderService struct {
-	folders DeleteFolderRepository
-	now     func() time.Time
+	metaCache *cache.FileMetadataCache
+	folders   DeleteFolderRepository
+	now       func() time.Time
 }
 
 func NewDeleteFolderService(folders DeleteFolderRepository) *DeleteFolderService {
 	return &DeleteFolderService{folders: folders, now: time.Now}
+}
+
+func (s *DeleteFolderService) WithCache(c *cache.FileMetadataCache) *DeleteFolderService {
+	s.metaCache = c
+	return s
 }
 
 type DeleteFolderInput struct {
@@ -271,7 +278,7 @@ func (s *DeleteFolderService) DeleteFolder(ctx context.Context, input DeleteFold
 	}
 
 	now := s.now()
-	err := s.folders.TrashFolder(ctx, input.UserID, input.FolderID, now, now.Add(DefaultTrashRetention))
+	ids, err := s.folders.TrashFolder(ctx, input.UserID, input.FolderID, now, now.Add(DefaultTrashRetention))
 	switch {
 	case errors.Is(err, repository.ErrFolderNotFound):
 		return ErrFolderNotFound
@@ -280,6 +287,7 @@ func (s *DeleteFolderService) DeleteFolder(ctx context.Context, input DeleteFold
 	case err != nil:
 		return err
 	default:
+		s.metaCache.EvictMany(context.WithoutCancel(ctx), ids)
 		return nil
 	}
 }

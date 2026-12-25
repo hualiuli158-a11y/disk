@@ -34,6 +34,7 @@ const (
 
 // FileDownloadMeta 缓存文件下载所需的核心只读元数据，避免每次下载都回源 MySQL JOIN。
 type FileDownloadMeta struct {
+	PhysicalID uint64    `json:"physical_id"`
 	FileID     uint64    `json:"file_id"`
 	UserID     uint64    `json:"user_id"`
 	FolderID   uint64    `json:"folder_id"`
@@ -123,6 +124,30 @@ func (c *FileMetadataCache) Evict(ctx context.Context, fileID uint64) {
 	c.mu.Unlock()
 	if c.redis != nil {
 		_ = c.redis.Del(ctx, metaRedisPrefix+fmt.Sprintf("%d", fileID)).Err()
+	}
+}
+
+// EvictMany clears a committed folder deletion in bounded batches.
+func (c *FileMetadataCache) EvictMany(ctx context.Context, ids []uint64) {
+	if c == nil {
+		return
+	}
+	for len(ids) > 0 {
+		batch := ids[:min(len(ids), 500)]
+		ids = ids[len(batch):]
+		c.mu.Lock()
+		for _, id := range batch {
+			delete(c.l1, id)
+		}
+		c.mu.Unlock()
+		if c.redis != nil {
+			_, _ = c.redis.Pipelined(ctx, func(p redis.Pipeliner) error {
+				for _, id := range batch {
+					p.Del(ctx, fmt.Sprintf("%s%d", metaRedisPrefix, id))
+				}
+				return nil
+			})
+		}
 	}
 }
 

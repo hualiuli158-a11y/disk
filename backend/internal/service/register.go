@@ -44,7 +44,7 @@ func NewRegisterService(users UserRegister, tokens TokenGenerator) *RegisterServ
 // Register 创建用户，并在创建成功后签发访问令牌。
 func (s *RegisterService) Register(ctx context.Context, input RegisterInput) (*RegisterResult, error) {
 	username := strings.TrimSpace(input.Username)
-	if username == "" || len(username) > 100 || !validPassword(input.Password) {
+	if n := utf8.RuneCountInString(username); n < 2 || n > 64 || !validPassword(input.Password) {
 		return nil, ErrInvalidRegisterInput
 	}
 

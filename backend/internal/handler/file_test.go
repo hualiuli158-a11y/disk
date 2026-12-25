@@ -141,7 +141,11 @@ func (f *handlerDeleteFileRepository) TrashFile(_ context.Context, userID uint64
 	return f.err
 }
 
-func (f *handlerDownloadFileRepository) FindFileForDownload(_ context.Context, userID uint64, fileID uint64) (*model.File, error) {
+func (f *handlerDownloadFileRepository) FindDownloadPhysical(_ context.Context, id uint64) (*model.PhysicalFile, error) {
+	return &f.file.PhysicalFile, nil
+}
+
+func (f *handlerDownloadFileRepository) FindDownloadState(_ context.Context, userID uint64, fileID uint64) (*model.File, error) {
 	f.receivedUserID = userID
 	f.receivedFileID = fileID
 	return f.file, f.err

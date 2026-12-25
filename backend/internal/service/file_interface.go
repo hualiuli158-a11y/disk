@@ -18,7 +18,8 @@ type ListFilesRepository interface {
 }
 
 type DownloadFileRepository interface {
-	FindFileForDownload(ctx context.Context, userID uint64, fileID uint64) (*model.File, error)
+	FindDownloadState(ctx context.Context, userID, fileID uint64) (*model.File, error)
+	FindDownloadPhysical(ctx context.Context, id uint64) (*model.PhysicalFile, error)
 }
 
 type DeleteFileRepository interface {

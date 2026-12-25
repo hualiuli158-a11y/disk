@@ -105,11 +105,11 @@ func (f *handlerMoveFolderRepository) MoveFolder(_ context.Context, userID uint6
 	return f.err
 }
 
-func (f *handlerDeleteFolderRepository) TrashFolder(_ context.Context, userID uint64, folderID uint64, _ time.Time, _ time.Time) error {
+func (f *handlerDeleteFolderRepository) TrashFolder(_ context.Context, userID uint64, folderID uint64, _ time.Time, _ time.Time) ([]uint64, error) {
 	f.called = true
 	f.receivedUserID = userID
 	f.receivedFolderID = folderID
-	return f.err
+	return nil, f.err
 }
 
 func (f *handlerFolderChildrenRepository) ListChildren(_ context.Context, userID uint64, folderID uint64) (*model.Folder, error) {

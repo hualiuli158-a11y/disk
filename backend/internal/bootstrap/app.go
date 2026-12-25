@@ -165,7 +165,7 @@ func New() (*App, error) {
 	listFoldersService := service.NewListFoldersService(foldersRepository)
 	renameFolderService := service.NewRenameFolderService(foldersRepository)
 	listFolderChildrenService := service.NewListFolderChildrenService(foldersRepository)
-	deleteFolderService := service.NewDeleteFolderService(trashRepository)
+	deleteFolderService := service.NewDeleteFolderService(trashRepository).WithCache(metaCache)
 	moveFolderService := service.NewMoveFolderService(foldersRepository)
 	folderContentsService := service.NewFolderContentsService(foldersRepository)
 	folderPathsService := service.NewFolderPathsService(foldersRepository)

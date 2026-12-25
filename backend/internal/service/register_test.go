@@ -80,7 +80,8 @@ func TestRegisterServiceRegisterRejectsInvalidInput(t *testing.T) {
 		{name: "密码为空", input: RegisterInput{Username: "alice"}},
 		{name: "密码太短", input: RegisterInput{Username: "alice", Password: "Short1!"}},
 		{name: "密码只有空白", input: RegisterInput{Username: "alice", Password: "        "}},
-		{name: "用户名过长", input: RegisterInput{Username: strings.Repeat("a", 101), Password: "password"}},
+		{name: "用户名过短", input: RegisterInput{Username: "字", Password: "password"}},
+		{name: "用户名过长", input: RegisterInput{Username: strings.Repeat("a", 65), Password: "password"}},
 		{name: "密码超过 bcrypt 上限", input: RegisterInput{Username: "alice", Password: strings.Repeat("p", 73)}},
 	}
 
@@ -150,5 +151,13 @@ func TestRegisterServiceRegisterReturnsTokenGenerationError(t *testing.T) {
 	_, err := register.Register(context.Background(), RegisterInput{Username: "alice", Password: "Correct-password1"})
 	if !errors.Is(err, tokenErr) {
 		t.Fatalf("期望令牌生成错误，实际错误: %v", err)
+	}
+}
+
+func TestRegisterUnicodeLength(t *testing.T) {
+	users := &fakeUserRegister{findErr: repository.ErrUserNotFound, createdID: 42}
+	_, err := NewRegisterService(users, &fakeTokenGenerator{token: "token"}).Register(context.Background(), RegisterInput{Username: strings.Repeat("汉", 64), Password: "simple123"})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

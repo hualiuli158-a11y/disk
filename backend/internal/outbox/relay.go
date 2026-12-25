@@ -3,6 +3,8 @@ package outbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"time"
 
 	"disk/internal/model"
@@ -59,13 +61,21 @@ func (r *Relay) RelayOnce(ctx context.Context) (sent int, failed int, err error)
 		if ctx.Err() != nil {
 			return sent, failed, ctx.Err()
 		}
-		var payload repository.StorageCleanupPayload
-		if err := json.Unmarshal([]byte(ev.Payload), &payload); err != nil || payload.StorageKey == "" {
-			_ = r.store.MarkSent(ctx, ev.ID, r.now())
+		if ev.EventType != model.OutboxEventTypeStorageCleanup {
 			continue
 		}
-		var dispatchErr error
-		if r.publisher != nil {
+		var payload struct {
+			repository.StorageCleanupPayload
+			CamelKey string `json:"storageKey"`
+		}
+		dispatchErr := json.Unmarshal([]byte(ev.Payload), &payload)
+		if payload.StorageKey == "" {
+			payload.StorageKey = payload.CamelKey
+		}
+		if dispatchErr != nil || strings.TrimSpace(payload.StorageKey) == "" || strings.TrimSpace(ev.EventID) == "" ||
+			(payload.CamelKey != "" && payload.CamelKey != payload.StorageKey) {
+			dispatchErr = errors.New("invalid storage cleanup payload")
+		} else if r.publisher != nil {
 			dispatchErr = r.publisher.PublishStorageCleanup(ctx, mq.StorageCleanupMessage{
 				EventID:    ev.EventID,
 				StorageKey: payload.StorageKey,
@@ -73,14 +83,20 @@ func (r *Relay) RelayOnce(ctx context.Context) (sent int, failed int, err error)
 			})
 		} else if r.direct != nil {
 			dispatchErr = r.direct.Delete(ctx, payload.StorageKey)
+		} else {
+			dispatchErr = errors.New("no cleanup dispatcher configured")
 		}
 		if dispatchErr != nil {
 			failed++
-			_ = r.store.MarkRetryOrFailed(ctx, ev, dispatchErr.Error(), r.now())
+			if e := r.store.MarkRetryOrFailed(ctx, ev, dispatchErr.Error(), r.now()); e != nil {
+				return sent, failed, e
+			}
 			continue
 		}
+		if e := r.store.MarkSent(ctx, ev.ID, r.now()); e != nil {
+			return sent, failed, e
+		}
 		sent++
-		_ = r.store.MarkSent(ctx, ev.ID, r.now())
 	}
 	return sent, failed, nil
 }

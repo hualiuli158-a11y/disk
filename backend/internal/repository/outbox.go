@@ -75,7 +75,7 @@ func (r *OutboxRepository) ClaimPendingEvents(ctx context.Context, now time.Time
 	nowUTC := now.UTC()
 	var candidates []model.OutboxEvent
 	if err := r.db.WithContext(ctx).
-		Where("status = ? AND next_retry_at <= ?", model.OutboxStatusPending, nowUTC).
+		Where("status = ? AND next_retry_at <= ? AND event_type = ?", model.OutboxStatusPending, nowUTC, model.OutboxEventTypeStorageCleanup).
 		Order("id ASC").
 		Limit(limit).
 		Find(&candidates).Error; err != nil {
@@ -90,7 +90,7 @@ func (r *OutboxRepository) ClaimPendingEvents(ctx context.Context, now time.Time
 	for _, ev := range candidates {
 		res := r.db.WithContext(ctx).
 			Model(&model.OutboxEvent{}).
-			Where("id = ? AND status = ? AND next_retry_at <= ?", ev.ID, model.OutboxStatusPending, nowUTC).
+			Where("id = ? AND status = ? AND next_retry_at <= ? AND event_type = ?", ev.ID, model.OutboxStatusPending, nowUTC, model.OutboxEventTypeStorageCleanup).
 			Updates(map[string]any{
 				"next_retry_at": leaseUntil,
 				"updated_at":    nowUTC,

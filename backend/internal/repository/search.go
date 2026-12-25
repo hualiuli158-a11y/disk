@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"disk/internal/model"
 
@@ -46,14 +47,14 @@ func (r *SearchRepository) Search(
 		return nil, 0, fmt.Errorf("unsupported search sort order %q", sortOrder)
 	}
 
-	pattern := "%" + query + "%"
+	pattern := "%" + strings.NewReplacer("/", "//", "%", "/%", "_", "/_").Replace(query) + "%"
 	folderQuery := `SELECT id, 'folder' AS kind, 0 AS kind_order, parent_id, name,
 		CAST(NULL AS SIGNED) AS size, NULL AS sha256, created_at, updated_at
-		FROM folders WHERE user_id = ? AND parent_id IS NOT NULL AND deleted_at IS NULL AND name LIKE ?`
+		FROM folders WHERE user_id = ? AND parent_id IS NOT NULL AND deleted_at IS NULL AND name LIKE ? ESCAPE '/'`
 	fileQuery := `SELECT f.id, 'file' AS kind, 1 AS kind_order, f.folder_id AS parent_id, f.name,
 		p.size AS size, p.sha256 AS sha256, f.created_at, f.updated_at
 		FROM files AS f JOIN physical_files AS p ON p.id = f.physical_file_id
-		WHERE f.user_id = ? AND f.deleted_at IS NULL AND f.name LIKE ?`
+		WHERE f.user_id = ? AND f.deleted_at IS NULL AND f.name LIKE ? ESCAPE '/'`
 
 	var baseQuery string
 	var args []any

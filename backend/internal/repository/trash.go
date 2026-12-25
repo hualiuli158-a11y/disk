@@ -32,7 +32,7 @@ func NewTrashRepository(db *gorm.DB) *TrashRepository {
 // TrashFile 为文件创建回收站条目，并将逻辑文件标记为已删除。
 func (r *TrashRepository) TrashFile(ctx context.Context, userID uint64, fileID uint64, trashedAt time.Time, expiresAt time.Time) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockTrashUser(tx, userID); err != nil {
+		if err := lockMutationUser(tx, userID); err != nil {
 			return err
 		}
 		var file model.File
@@ -69,9 +69,10 @@ func (r *TrashRepository) TrashFile(ctx context.Context, userID uint64, fileID u
 }
 
 // TrashFolder 为文件夹创建回收站条目，并递归标记目录树及其中的文件为已删除。
-func (r *TrashRepository) TrashFolder(ctx context.Context, userID uint64, folderID uint64, trashedAt time.Time, expiresAt time.Time) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockTrashUser(tx, userID); err != nil {
+func (r *TrashRepository) TrashFolder(ctx context.Context, userID uint64, folderID uint64, trashedAt time.Time, expiresAt time.Time) ([]uint64, error) {
+	var fileIDs []uint64
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockMutationUser(tx, userID); err != nil {
 			return err
 		}
 		var root model.Folder
@@ -106,7 +107,7 @@ func (r *TrashRepository) TrashFolder(ctx context.Context, userID uint64, folder
 		}
 		keyPrefix := strconv.FormatUint(entry.ID, 10) + ":"
 		if len(files) > 0 {
-			fileIDs := make([]uint64, 0, len(files))
+			fileIDs = make([]uint64, 0, len(files))
 			for _, file := range files {
 				fileIDs = append(fileIDs, file.ID)
 			}
@@ -127,6 +128,7 @@ func (r *TrashRepository) TrashFolder(ctx context.Context, userID uint64, folder
 		}
 		return nil
 	})
+	return fileIDs, err
 }
 
 // ListTrash 分页查询当前用户的回收站条目，并返回条目总数。
@@ -161,7 +163,7 @@ func (r *TrashRepository) ListExpiredTrashEntries(ctx context.Context, now time.
 // RestoreTrash 将回收站中的文件或文件夹恢复到原目录；原目录不存在时恢复到根目录。
 func (r *TrashRepository) RestoreTrash(ctx context.Context, userID uint64, trashID uint64) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockTrashUser(tx, userID); err != nil {
+		if err := lockMutationUser(tx, userID); err != nil {
 			return err
 		}
 		entry, err := findTrashEntryForUpdate(tx, userID, trashID)
@@ -239,7 +241,7 @@ func (r *TrashRepository) PermanentlyDeleteTrash(ctx context.Context, userID uin
 	err := database.WithDeadlockRetry(ctx, database.DefaultDeadlockMaxAttempts, func() error {
 		storageKeys = storageKeys[:0]
 		return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			if err := lockTrashUser(tx, userID); err != nil {
+			if err := lockMutationUser(tx, userID); err != nil {
 				return err
 			}
 			entry, err := findTrashEntryForUpdate(tx, userID, trashID)
@@ -250,7 +252,7 @@ func (r *TrashRepository) PermanentlyDeleteTrash(ctx context.Context, userID uin
 			switch entry.ResourceType {
 			case model.TrashResourceFile:
 				var file model.File
-				if err := tx.Unscoped().Where("id = ? AND user_id = ?", entry.ResourceID, userID).First(&file).Error; err != nil {
+				if err := tx.Unscoped().Where("id = ? AND user_id = ? AND trash_id = ? AND deleted_at IS NOT NULL", entry.ResourceID, userID, entry.ID).First(&file).Error; err != nil {
 					if errors.Is(err, gorm.ErrRecordNotFound) {
 						return ErrTrashNotFound
 					}
@@ -262,7 +264,7 @@ func (r *TrashRepository) PermanentlyDeleteTrash(ctx context.Context, userID uin
 				}
 				storageKeys = append(storageKeys, keys...)
 			case model.TrashResourceFolder:
-				nodes, err := allFolderTreeNodes(tx, userID, entry.ResourceID)
+				nodes, err := trashFolderTreeNodes(tx, userID, entry.ResourceID, entry.ID)
 				if err != nil {
 					return err
 				}
@@ -271,7 +273,7 @@ func (r *TrashRepository) PermanentlyDeleteTrash(ctx context.Context, userID uin
 					folderIDs = append(folderIDs, node.ID)
 				}
 				var files []model.File
-				if err := tx.Unscoped().Where("user_id = ? AND folder_id IN ?", userID, folderIDs).Find(&files).Error; err != nil {
+				if err := tx.Unscoped().Where("user_id = ? AND folder_id IN ? AND trash_id = ? AND deleted_at IS NOT NULL", userID, folderIDs, entry.ID).Find(&files).Error; err != nil {
 					return fmt.Errorf("find files for permanent folder delete: %w", err)
 				}
 				keys, err := permanentlyDeleteFiles(tx, userID, files)
@@ -280,16 +282,20 @@ func (r *TrashRepository) PermanentlyDeleteTrash(ctx context.Context, userID uin
 				}
 				storageKeys = append(storageKeys, keys...)
 
-				fileIDs := make([]uint64, 0, len(files))
-				for _, file := range files {
-					fileIDs = append(fileIDs, file.ID)
+				// 仅迁移独立条目的外键。原位置仍记录在 trash_entries，恢复时按现有规则回退到根目录。
+				rootID, err := restoreTargetFolderID(tx, userID, nil)
+				if err != nil {
+					return err
 				}
-				query := tx.Where("user_id = ? AND resource_type = ? AND resource_id IN ?", userID, model.TrashResourceFolder, folderIDs)
-				if len(fileIDs) > 0 {
-					query = query.Or("user_id = ? AND resource_type = ? AND resource_id IN ?", userID, model.TrashResourceFile, fileIDs)
+				if err := tx.Unscoped().Model(&model.File{}).
+					Where("user_id = ? AND folder_id IN ? AND trash_id <> ? AND deleted_at IS NOT NULL", userID, folderIDs, entry.ID).
+					UpdateColumn("folder_id", rootID).Error; err != nil {
+					return err
 				}
-				if err := query.Delete(&model.TrashEntry{}).Error; err != nil {
-					return fmt.Errorf("delete nested trash entries: %w", err)
+				if err := tx.Unscoped().Model(&model.Folder{}).
+					Where("user_id = ? AND parent_id IN ? AND trash_id <> ? AND deleted_at IS NOT NULL", userID, folderIDs, entry.ID).
+					UpdateColumn("parent_id", rootID).Error; err != nil {
+					return err
 				}
 
 				sort.Slice(nodes, func(i, j int) bool { return nodes[i].Depth > nodes[j].Depth })
@@ -331,16 +337,16 @@ func activeFolderTreeIDs(tx *gorm.DB, userID uint64, rootID uint64) ([]uint64, e
 	return ids, nil
 }
 
-// allFolderTreeNodes 查询完整目录树的节点及深度，包含已软删除的目录。
-func allFolderTreeNodes(tx *gorm.DB, userID uint64, rootID uint64) ([]folderTreeNode, error) {
+// 只处理当前回收站条目内的目录，独立删除的子树仍可恢复。
+func trashFolderTreeNodes(tx *gorm.DB, userID, rootID, trashID uint64) ([]folderTreeNode, error) {
 	nodes := make([]folderTreeNode, 0)
 	query := `WITH RECURSIVE tree AS (
-		SELECT id, 0 AS depth FROM folders WHERE id = ? AND user_id = ?
+		SELECT id, 0 AS depth FROM folders WHERE id = ? AND user_id = ? AND trash_id = ? AND deleted_at IS NOT NULL
 		UNION ALL
 		SELECT f.id, tree.depth + 1 FROM folders AS f JOIN tree ON f.parent_id = tree.id
-		WHERE f.user_id = ?
+		WHERE f.user_id = ? AND f.trash_id = ? AND f.deleted_at IS NOT NULL
 	) SELECT id, depth FROM tree`
-	if err := tx.Raw(query, rootID, userID, userID).Scan(&nodes).Error; err != nil {
+	if err := tx.Raw(query, rootID, userID, trashID, userID, trashID).Scan(&nodes).Error; err != nil {
 		return nil, fmt.Errorf("find complete folder tree %d: %w", rootID, err)
 	}
 	if len(nodes) == 0 {
@@ -349,15 +355,15 @@ func allFolderTreeNodes(tx *gorm.DB, userID uint64, rootID uint64) ([]folderTree
 	return nodes, nil
 }
 
-// lockTrashUser 锁定用户记录，使同一用户的回收站写操作串行执行。
-func lockTrashUser(tx *gorm.DB, userID uint64) error {
+// lockMutationUser 串行化同一用户的目录写入与回收站操作。
+func lockMutationUser(tx *gorm.DB, userID uint64) error {
 	var user model.User
 	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Where("id = ?", userID).First(&user).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ErrUserNotFound
 	}
 	if err != nil {
-		return fmt.Errorf("lock user %d for trash operation: %w", userID, err)
+		return fmt.Errorf("lock user %d for mutation: %w", userID, err)
 	}
 	return nil
 }

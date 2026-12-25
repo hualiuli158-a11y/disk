@@ -38,6 +38,30 @@ type StorageCleanupMessage struct {
 	Reason     string `json:"reason"`
 }
 
+// UnmarshalJSON also accepts existing messages written by the Java publisher.
+func (m *StorageCleanupMessage) UnmarshalJSON(data []byte) error {
+	type wire StorageCleanupMessage
+	var v struct {
+		wire
+		ID  string `json:"eventId"`
+		Key string `json:"storageKey"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if v.EventID == "" {
+		v.EventID = v.ID
+	}
+	if v.StorageKey == "" {
+		v.StorageKey = v.Key
+	}
+	if v.EventID == "" || v.StorageKey == "" || (v.ID != "" && v.EventID != v.ID) || (v.Key != "" && v.StorageKey != v.Key) {
+		return errors.New("invalid cleanup message")
+	}
+	*m = StorageCleanupMessage(v.wire)
+	return nil
+}
+
 // RabbitClient 封装 RabbitMQ 拓扑声明、Publisher Confirm 可靠投递、幂等消费与 DLQ 手动 Ack 重放。
 type RabbitClient struct {
 	conn     *amqp.Connection
@@ -182,7 +206,7 @@ func (c *RabbitClient) RunConsumer(ctx context.Context, deleteFn func(ctx contex
 			}
 			var msg StorageCleanupMessage
 			if err := json.Unmarshal(d.Body, &msg); err != nil || msg.StorageKey == "" {
-				_ = d.Ack(false)
+				_ = d.Nack(false, false)
 				continue
 			}
 			// Redis 幂等检查：避免重复消费
