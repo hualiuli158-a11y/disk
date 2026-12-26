@@ -43,12 +43,49 @@ test('autosaves do not create history; Ctrl+S snapshots clean and dirty content 
   await expect(page.locator('.save-state')).toHaveText('已保存');
   await historyCount(page, 3, false);
   await page.getByRole('button', { name: '版本历史', exact: true }).click();
-  page.once('dialog', dialog => dialog.accept());
-  await page.locator('.history-version').first().getByRole('button', { name: '恢复此版本' }).click();
-  await expect(page.locator('.history-version')).toHaveCount(4);
+  const confirm = page.waitForEvent('dialog');
+  const restore = page.locator('.history-version').first().getByRole('button', { name: '恢复此版本' }).click();
+  const dialog = await confirm;
+  const message = dialog.message();
+  await dialog.accept();
+  await restore;
+  expect(message).toContain('已保存的内容会保留在版本历史中');
+  expect(message).not.toContain('未保存的草稿会被放弃');
+  await expect(page.locator('.history-version')).toHaveCount(5);
   await page.getByRole('button', { name: '关闭版本历史' }).click();
   await expect(editor).toContainText('手动保存第三段');
   await expect(editor).not.toContainText('未建快照的第四段');
+});
+
+test('cancelling restore preserves a local draft after a failed save', async ({ page }) => {
+  const editor = await openNote(page);
+  await editor.click();
+  await editor.press('Control+End');
+  await page.keyboard.insertText('\n先保存一个可以回退的版本');
+  await editor.press('Control+s');
+  await expect(page.getByText('已保存版本快照', { exact: true })).toBeVisible();
+  await page.evaluate(async () => {
+    const entry = performance.getEntriesByType('resource').find(resource => new URL(resource.name).pathname === '/src/services/api.ts');
+    if (!entry) throw new Error('Demo API is unavailable');
+    const { api, ApiError } = await import(entry.name);
+    api.updateFileContent = async () => { throw new ApiError('保存暂不可用', 503); };
+  });
+  await editor.click();
+  await editor.press('Control+End');
+  await page.keyboard.insertText('\n仍留在本机的草稿');
+  await expect(page.locator('.editor-notice.error')).toBeVisible();
+  await page.getByRole('button', { name: '版本历史', exact: true }).click();
+  const confirm = page.waitForEvent('dialog');
+  const restore = page.getByRole('button', { name: '恢复此版本', exact: true }).click();
+  const dialog = await confirm;
+  const message = dialog.message();
+  await dialog.dismiss();
+  await restore;
+  expect(message).toContain('已保存的内容会保留在版本历史中');
+  expect(message).toContain('此浏览器中未保存的草稿会被放弃');
+  await expect(page.locator('.history-version')).toHaveCount(2);
+  await page.getByRole('button', { name: '关闭版本历史' }).click();
+  await expect(editor).toContainText('仍留在本机的草稿');
 });
 
 test('Ctrl+S during an in-flight autosave queues a snapshot with the new version token', async ({ page }) => {

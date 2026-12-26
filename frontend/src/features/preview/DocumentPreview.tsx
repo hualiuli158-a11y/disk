@@ -26,7 +26,7 @@ interface Props {
   onDiscardDraftAndReload: () => void;
   onDownload: (item: ContentItem) => void;
   onReload: () => void;
-  onRestoreVersion: (versionId: number) => Promise<boolean>;
+  onRestoreVersion: (versionId: number, versionTime: string) => Promise<boolean>;
 }
 
 export default function DocumentPreview({ file, preview, draft, mediaNavigation, onDraftChange, onSave, onDiscardDraftAndReload, onDownload, onReload, onRestoreVersion }: Props) {

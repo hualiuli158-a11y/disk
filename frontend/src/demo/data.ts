@@ -177,6 +177,14 @@ export function createDemoApi(): BackendApi {
     if (!file || trashedFiles.has(id) || file.item.parent_id == null || !alive(file.item.parent_id)) return fail('文件不存在');
     return file;
   };
+  const folderIsWithin = (id: number | null, ancestor: number): boolean => {
+    if (id == null || !alive(id)) return false;
+    while (id != null) {
+      if (id === ancestor) return true;
+      id = folders.get(id)?.parent_id ?? null;
+    }
+    return false;
+  };
   const folderChildren = (id: number) => [...folders.values()].filter(folder => folder.parent_id === id && alive(folder.id)).map(copyFolder);
   const writeVersion = (file: DemoFile, blob: Blob, source: FileVersion['source'], restoredFrom?: number) => {
     const version: DemoVersion = { id: nextVersion++, blob, sha256: blob === file.blob && file.item.sha256 ? file.item.sha256 : sha(), createdAt: now(), source, restoredFrom };
@@ -283,7 +291,10 @@ export function createDemoApi(): BackendApi {
     },
     search: async (query, page = 1, options: SearchQuery = {}) => pageOf(sorted(visibleItems().filter(item =>
       (options.kind === 'file' ? item.type === 'file' : options.kind === 'folder' ? item.type === 'folder' : true)
-      && item.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())), options), page),
+      && item.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())
+      && (options.folderId == null || folderIsWithin(item.parent_id, options.folderId))
+      && (!options.modifiedFrom || Date.parse(item.updated_at) >= Date.parse(options.modifiedFrom))
+      && (!options.modifiedBefore || Date.parse(item.updated_at) < Date.parse(options.modifiedBefore))), options), page),
     trash: async (page = 1) => pageOf([...trash.values()].sort((a, b) => b.trashed_at.localeCompare(a.trashed_at)), page),
     createFolder: async (parentId, name) => {
       folderAt(parentId);
@@ -405,14 +416,25 @@ export function createDemoApi(): BackendApi {
     restore: async id => {
       const entry = trash.get(id);
       if (!entry) return fail('回收站项目不存在');
+      const original = entry.original_parent_id;
+      const target = original != null && alive(original) ? original : rootId;
       if (entry.type === 'folder') {
         const folder = folders.get(entry.resource_id);
-        if (folder) { folder.parent_id = entry.original_parent_id != null && alive(entry.original_parent_id) ? entry.original_parent_id : rootId; trashedFolders.delete(folder.id); }
+        if (!folder) return fail('文件夹不存在');
+        if (folderChildren(target).some(child => child.name === folder.name)) return fail('恢复位置存在同名文件夹', 409);
+        folder.parent_id = target;
+        trashedFolders.delete(folder.id);
       } else {
         const file = files.get(entry.resource_id);
-        if (file) { file.item.parent_id = entry.original_parent_id != null && alive(entry.original_parent_id) ? entry.original_parent_id : rootId; trashedFiles.delete(file.item.id); }
+        if (!file) return fail('文件不存在');
+        if (visibleItems().some(item => item.type === 'file' && item.parent_id === target && item.name === file.item.name)) {
+          return fail('恢复位置存在同名文件', 409);
+        }
+        file.item.parent_id = target;
+        trashedFiles.delete(file.item.id);
       }
       trash.delete(id);
+      return { folder_id: target, folder_name: folderAt(target).name, is_root: target === rootId, used_root_fallback: target !== original };
     },
     permanentlyDelete: async id => {
       const entry = trash.get(id);

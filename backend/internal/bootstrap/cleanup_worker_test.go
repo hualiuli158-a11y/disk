@@ -62,7 +62,9 @@ func (r observedTrashRepository) ListExpiredTrashEntries(context.Context, time.T
 	}
 	return nil, nil
 }
-func (r observedTrashRepository) RestoreTrash(context.Context, uint64, uint64) error { return nil }
+func (r observedTrashRepository) RestoreTrash(context.Context, uint64, uint64) (model.TrashRestoreDestination, error) {
+	return model.TrashRestoreDestination{FolderID: 7, FolderName: "docs"}, nil
+}
 func (r observedTrashRepository) PermanentlyDeleteTrash(context.Context, uint64, uint64) ([]string, error) {
 	return nil, nil
 }

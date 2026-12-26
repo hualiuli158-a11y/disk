@@ -1087,10 +1087,27 @@ const docTemplate = `{
                 "parameters": [
                     {
                         "type": "string",
-                        "description": "搜索关键字",
+                        "description": "搜索关键字，设置目录或修改时间筛选时可省略",
                         "name": "q",
-                        "in": "query",
-                        "required": true
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "搜索指定目录及其子目录",
+                        "name": "folder_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "修改时间起点，含边界，RFC3339",
+                        "name": "modified_from",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "修改时间终点，不含边界，RFC3339",
+                        "name": "modified_before",
+                        "in": "query"
                     },
                     {
                         "type": "string",
@@ -1138,6 +1155,12 @@ const docTemplate = `{
                     },
                     "401": {
                         "description": "未提供有效的身份凭证",
+                        "schema": {
+                            "$ref": "#/definitions/app.ErrorResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "搜索请求过多",
                         "schema": {
                             "$ref": "#/definitions/app.ErrorResponse"
                         }
@@ -1279,8 +1302,11 @@ const docTemplate = `{
                     }
                 ],
                 "responses": {
-                    "204": {
-                        "description": "恢复成功"
+                    "200": {
+                        "description": "恢复成功及实际目标目录",
+                        "schema": {
+                            "$ref": "#/definitions/model.TrashRestoreDestination"
+                        }
                     },
                     "400": {
                         "description": "ID 不合法",
@@ -1946,6 +1972,23 @@ const docTemplate = `{
                 "size": {
                     "type": "integer",
                     "example": 1048576
+                }
+            }
+        },
+        "model.TrashRestoreDestination": {
+            "type": "object",
+            "properties": {
+                "folder_id": {
+                    "type": "integer"
+                },
+                "folder_name": {
+                    "type": "string"
+                },
+                "is_root": {
+                    "type": "boolean"
+                },
+                "used_root_fallback": {
+                    "type": "boolean"
                 }
             }
         }

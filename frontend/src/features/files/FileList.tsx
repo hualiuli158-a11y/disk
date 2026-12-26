@@ -39,6 +39,15 @@ interface Props {
   sortField: ContentSortField;
   sortOrder: SortOrder;
   searchKind: SearchKind;
+  hasSearch: boolean;
+  invalidSearchDates: boolean;
+  searchDirectoryName: string | null;
+  searchDates: { from: string; through: string };
+  onChooseSearchDirectory: () => void;
+  onClearSearchDirectory: () => void;
+  onClearSearchDates: () => void;
+  onClearSearchFilters: () => void;
+  onSearchDateChange: (field: 'from' | 'through', value: string) => void;
   selectedKeys: ReadonlySet<string>;
   inlineEdit: InlineFileEdit;
   onQueryChange: (value: string) => void;
@@ -83,6 +92,8 @@ export default function FileList(props: Props) {
   const {
     section, heading, loading, loadError, busy, uploading, query, searchRef, page, currentPage, items,
     sortField, sortOrder, searchKind, selectedKeys, inlineEdit,
+    hasSearch, invalidSearchDates, searchDirectoryName, searchDates,
+    onChooseSearchDirectory, onClearSearchDirectory, onClearSearchDates, onClearSearchFilters, onSearchDateChange,
     onQueryChange, onRefresh, onRetry, onSortChange, onSearchKindChange, onSelectionChange,
     onStartCreate, onStartCreateInside, onBeginRename, onCommitInlineEdit, onCancelInlineEdit,
     onUpload, onChooseUploadTarget, onUploadFilesToFolder, onOpen, searchPaths, onLocateFolder, onDownload,
@@ -228,7 +239,7 @@ export default function FileList(props: Props) {
     return <div className="file-list-row trash-row" key={item.id} title={`删除于 ${formatDate(item.trashed_at)}；计划清理于 ${formatDate(item.expires_at)}`}>
       <div className="row-primary"><span className="folder-glyph"><Icon name={item.type === 'folder' ? 'folder' : 'file'} size={20} /></span><span className="row-name truncate">{item.name}</span></div>
       <span className="trash-expiry">{formatTrashExpiry(item.expires_at)}</span>
-      <div className="row-actions"><Button icon="arrowLeft" label="恢复" onClick={() => onRestore(item)} /><Button icon="trash" label="永久删除" onClick={() => onPermanentlyDelete(item)} /></div>
+      <div className="row-actions"><Button icon="arrowLeft" label="恢复" disabled={busy} onClick={() => onRestore(item)} /><Button icon="trash" label="永久删除" disabled={busy} onClick={() => onPermanentlyDelete(item)} /></div>
     </div>;
   }
 
@@ -241,11 +252,8 @@ export default function FileList(props: Props) {
     })));
   };
 
-  const openFilterMenu = (event: MouseEvent<HTMLButtonElement>) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    const options: Array<{ kind: SearchKind; label: string }> = [{ kind: 'all', label: '全部' }, { kind: 'file', label: '只看文件' }, { kind: 'folder', label: '只看文件夹' }];
-    showMenu({ x: rect.left, y: rect.bottom + 5 }, options.map(option => ({ label: option.label, checked: searchKind === option.kind, action: () => onSearchKindChange(option.kind) })));
-  };
+  const hasDateFilter = !!(searchDates.from || searchDates.through);
+  const hasFilters = searchKind !== 'all' || searchDirectoryName != null || hasDateFilter;
 
   const hasInlineCreate = section === 'files' && inlineEdit?.mode === 'create';
   const showContentList = section !== 'trash' && (contentItems.length > 0 || hasInlineCreate);
@@ -255,13 +263,38 @@ export default function FileList(props: Props) {
       {section === 'files' && <div className="quick-actions"><button onClick={() => onStartCreate('note')} disabled={busy}><Icon name="plus" size={15} />新建笔记</button><button onClick={() => onStartCreate('folder')} disabled={busy}><Icon name="folderPlus" size={15} />文件夹</button><button onClick={onUpload} disabled={busy || uploading}><Icon name="upload" size={15} />上传</button></div>}
       <div className="listing-tools">
       {loading && <span className="loading-dot" role="status" aria-label="正在加载" />}
-      {section === 'search' && <button type="button" className={`icon-button list-tool-button ${searchKind !== 'all' ? 'active' : ''}`} title="筛选搜索结果" aria-label="筛选搜索结果" onClick={openFilterMenu}><Icon name="filter" size={17} /></button>}
       {section !== 'trash' && <button type="button" className="icon-button list-tool-button" title="排序" aria-label="排序" onClick={openSortMenu}><Icon name="sort" size={17} /></button>}
       {section === 'files' && <Button icon="clock" label="刷新" onClick={onRefresh} />}
     </div></div>
     {section === 'search' && <div className="main-search"><Icon name="search" size={20} /><input ref={searchRef} value={query} onChange={event => onQueryChange(event.target.value)} placeholder="搜索文件或文件夹" /></div>}
+    {section === 'search' && <div className="search-filters" role="group" aria-label="搜索筛选">
+      <div className="search-filter">
+        <label>文件类型
+          <select value={searchKind} onChange={event => onSearchKindChange(event.target.value as SearchKind)}>
+            <option value="all">全部类型</option>
+            <option value="file">只看文件</option>
+            <option value="folder">只看文件夹</option>
+          </select>
+        </label>
+        {searchKind !== 'all' && <Button icon="close" label="清除类型筛选" onClick={() => onSearchKindChange('all')} />}
+      </div>
+      <div className="search-filter">
+        <button type="button" className="search-directory" onClick={onChooseSearchDirectory} title={searchDirectoryName ?? undefined}>
+          <Icon name="folder" size={16} />
+          <span className="truncate">{searchDirectoryName ? `目录 · ${searchDirectoryName}` : '全部目录'}</span>
+        </button>
+        {searchDirectoryName && <Button icon="close" label="清除目录筛选" onClick={onClearSearchDirectory} />}
+      </div>
+      <div className="search-filter search-date-filter">
+        <label>修改日期从<input type="date" aria-invalid={invalidSearchDates} value={searchDates.from} onChange={event => onSearchDateChange('from', event.target.value)} /></label>
+        <label>到<input type="date" aria-label="修改日期到" aria-invalid={invalidSearchDates} value={searchDates.through} onChange={event => onSearchDateChange('through', event.target.value)} /></label>
+        {hasDateFilter && <Button icon="close" label="清除修改日期筛选" onClick={onClearSearchDates} />}
+      </div>
+      {hasFilters && <button type="button" className="clear-search-filters" onClick={onClearSearchFilters}>清除筛选</button>}
+    </div>}
     {selectedItems.length > 0 && <div className="selection-bar"><strong>已选 {selectedItems.length} 项</strong><div>{selectedItems.length < contentItems.length && <button type="button" onClick={() => onSelectionChange(contentItems)}>全选本页</button>}<button type="button" onClick={() => onRequestMove(selectedItems)}><Icon name="move" size={16} />移动</button><button type="button" className="danger" onClick={() => onRemoveItems(selectedItems)}><Icon name="trash" size={16} />删除</button><button type="button" onClick={() => onSelectionChange([])}>取消</button></div></div>}
-    {section === 'search' && !query.trim() ? <Empty icon="search" title="开始搜索" text="输入文件或文件夹名称，查找你的内容。" />
+    {section === 'search' && invalidSearchDates ? <Empty icon="search" title="日期范围无效" text="结束日期应等于或晚于开始日期。" />
+      : section === 'search' && !hasSearch ? <Empty icon="search" title="开始搜索" text="输入名称，或选择目录、修改日期。" />
       : loading ? <div className="list-loading" role="status"><span className="loading-dot" />正在加载内容…</div>
       : loadError ? <Empty icon="folder" title="加载失败" text={loadError}
           action={<button type="button" className="empty-action" onClick={onRetry}>重试加载</button>} />
@@ -273,7 +306,7 @@ export default function FileList(props: Props) {
         </div>
       : <Empty icon={section === 'trash' ? 'trash' : section === 'search' ? 'search' : 'folder'}
           title={section === 'trash' ? '回收站是空的' : section === 'search' ? '没有找到' : '这里还是空的'}
-          text={section === 'trash' ? '移到回收站的文件会暂时保存在这里。' : section === 'search' ? '试试缩短关键词，或切换文件类型筛选。' : '上传文件，或在上方新建笔记和文件夹。'}
+          text={section === 'trash' ? '移到回收站的文件会暂时保存在这里。' : section === 'search' ? '试试缩短关键词或放宽筛选条件。' : '上传文件，或在上方新建笔记和文件夹。'}
           action={section === 'files' ? <button type="button" className="empty-action" onClick={onUpload} disabled={busy || uploading}><Icon name="upload" size={17} />上传文件</button> : undefined} />}
     {!!currentPage && currentPage.total_pages > 1 && <div className="pagination"><button aria-label="上一页" disabled={page <= 1} onClick={() => onPageChange(page - 1)}><Icon name="arrowLeft" size={16} /></button><span>{page} / {currentPage.total_pages}</span><button aria-label="下一页" disabled={page >= currentPage.total_pages} onClick={() => onPageChange(page + 1)}><Icon name="chevron" size={16} /></button></div>}
     {menu && <ContextMenu position={menu.position} items={menu.items} onClose={() => setMenu(null)} />}

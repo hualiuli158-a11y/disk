@@ -2,7 +2,10 @@ package handler
 
 import (
 	"errors"
+	"strconv"
+	"time"
 
+	"disk/internal/model"
 	"disk/internal/service"
 	"disk/pkg/app"
 	"disk/pkg/errcode"
@@ -38,7 +41,10 @@ type SearchResponse struct {
 // @Tags 搜索
 // @Produce json
 // @Security BearerAuth
-// @Param q query string true "搜索关键字"
+// @Param q query string false "搜索关键字，设置目录或修改时间筛选时可省略"
+// @Param folder_id query int false "搜索指定目录及其子目录"
+// @Param modified_from query string false "修改时间起点，含边界，RFC3339"
+// @Param modified_before query string false "修改时间终点，不含边界，RFC3339"
 // @Param type query string false "类型：all、folder、file，默认 all"
 // @Param page query int false "页码，默认 1"
 // @Param page_size query int false "每页数量，默认 50，最大 100"
@@ -68,9 +74,15 @@ func (h *SearchHandler) Search(c *gin.Context) {
 		return
 	}
 
+	filters, err := parseSearchFilters(c)
+	if err != nil {
+		app.NewResponse(c).ToErrorResponse(errcode.InvalidParams)
+		return
+	}
+
 	result, err := h.search.Search(c.Request.Context(), service.SearchInput{
 		UserID: userID, Query: c.Query("q"), Kind: c.Query("type"), Page: page, PageSize: pageSize,
-		SortField: c.Query("sort"), SortOrder: c.Query("order"),
+		SortField: c.Query("sort"), SortOrder: c.Query("order"), Filters: filters,
 	})
 	switch {
 	case errors.Is(err, service.ErrFolderUserNotFound):
@@ -97,4 +109,28 @@ func (h *SearchHandler) Search(c *gin.Context) {
 		TotalPages: result.TotalPages, Query: result.Query, Type: result.Kind,
 		Sort: result.SortField, Order: result.SortOrder,
 	})
+}
+
+func parseSearchFilters(c *gin.Context) (model.SearchFilters, error) {
+	var filters model.SearchFilters
+	if raw := c.Query("folder_id"); raw != "" {
+		id, err := strconv.ParseUint(raw, 10, 63)
+		if err != nil || id == 0 {
+			return filters, service.ErrInvalidSearchQuery
+		}
+		filters.FolderID = id
+	}
+	for _, bound := range []struct {
+		key    string
+		output **time.Time
+	}{{"modified_from", &filters.ModifiedFrom}, {"modified_before", &filters.ModifiedBefore}} {
+		if raw := c.Query(bound.key); raw != "" {
+			parsed, err := time.Parse(time.RFC3339, raw)
+			if err != nil || parsed.UTC().Year() < 1000 || parsed.UTC().Year() > 9999 {
+				return filters, service.ErrInvalidSearchQuery
+			}
+			*bound.output = &parsed
+		}
+	}
+	return filters, nil
 }

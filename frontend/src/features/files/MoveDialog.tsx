@@ -6,6 +6,7 @@ import { canMoveItemsTo } from './fileOperations';
 import type { FileOperationItem } from './fileOperations';
 
 interface Props {
+  mode?: 'move' | 'search';
   items: FileOperationItem[];
   rootId: number;
   folders: Record<number, Folder>;
@@ -15,7 +16,7 @@ interface Props {
   onClose: () => void;
 }
 
-export default function MoveDialog({ items, rootId, folders, children, onLoadChildren, onConfirm, onClose }: Props) {
+export default function MoveDialog({ items, mode = 'move', rootId, folders, children, onLoadChildren, onConfirm, onClose }: Props) {
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set([rootId]));
   const [targetId, setTargetId] = useState<number | null>(null);
   const [pending, setPending] = useState(false);
@@ -69,7 +70,7 @@ export default function MoveDialog({ items, rootId, folders, children, onLoadChi
     const folder = folders[folderId];
     if (!folder) return null;
     const open = expanded.has(folderId);
-    const allowed = canMoveItemsTo(items, folderId, folders);
+    const allowed = mode === 'search' || canMoveItemsTo(items, folderId, folders);
     return <div key={folderId}>
       <div className={`move-folder-row ${targetId === folderId ? 'selected' : ''} ${allowed ? '' : 'disabled'}`} style={{ paddingLeft: 10 + depth * 17 }}>
         <button type="button" className="move-folder-toggle" aria-label={open ? '收起' : '展开'} disabled={pending} onClick={() => void toggle(folderId)}><Icon name={open ? 'down' : 'chevron'} size={14} /></button>
@@ -89,10 +90,10 @@ export default function MoveDialog({ items, rootId, folders, children, onLoadChi
 
   return <div className="modal-backdrop" onMouseDown={() => { if (!pending) onClose(); }}>
     <div ref={dialogRef} className="modal move-dialog" role="dialog" aria-modal="true" aria-busy={pending} aria-labelledby="move-dialog-title" onKeyDown={handleDialogKey} onMouseDown={event => event.stopPropagation()}>
-      <div className="modal-icon"><Icon name="move" size={22} /></div>
-      <h2 id="move-dialog-title">移动 {items.length} 项</h2>
+      <div className="modal-icon"><Icon name={mode === 'search' ? 'search' : 'move'} size={22} /></div>
+      <h2 id="move-dialog-title">{mode === 'search' ? '选择搜索目录' : `移动 ${items.length} 项`}</h2>
       <div className="move-folder-tree">{renderFolder(rootId, 0)}</div>
-      <div className="modal-actions"><button type="button" onClick={onClose} disabled={pending}>取消</button><button type="button" className="primary-button" disabled={targetId == null || pending} onClick={() => void submit()}>{pending ? '移动中…' : '移动'}</button></div>
+      <div className="modal-actions"><button type="button" onClick={onClose} disabled={pending}>取消</button><button type="button" className="primary-button" disabled={targetId == null || pending} onClick={() => void submit()}>{mode === 'search' ? '搜索此目录及子目录' : pending ? '移动中…' : '移动'}</button></div>
     </div>
   </div>;
 }

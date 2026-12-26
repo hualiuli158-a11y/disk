@@ -18,3 +18,10 @@ type TrashEntry struct {
 	TrashedAt        time.Time `gorm:"not null;index"`
 	ExpiresAt        time.Time `gorm:"not null;index"`
 }
+
+type TrashRestoreDestination struct {
+	FolderID         uint64 `json:"folder_id"`
+	FolderName       string `json:"folder_name"`
+	IsRoot           bool   `json:"is_root"`
+	UsedRootFallback bool   `json:"used_root_fallback"`
+}

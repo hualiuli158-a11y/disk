@@ -42,9 +42,9 @@ func (f *trashServiceRepositoryFake) ListExpiredTrashEntries(context.Context, ti
 	return f.expired, nil
 }
 
-func (f *trashServiceRepositoryFake) RestoreTrash(_ context.Context, _ uint64, trashID uint64) error {
+func (f *trashServiceRepositoryFake) RestoreTrash(_ context.Context, _ uint64, trashID uint64) (model.TrashRestoreDestination, error) {
 	f.restored = append(f.restored, trashID)
-	return nil
+	return model.TrashRestoreDestination{FolderID: 7, FolderName: "docs"}, nil
 }
 
 func (f *trashServiceRepositoryFake) PermanentlyDeleteTrash(_ context.Context, _ uint64, trashID uint64) ([]string, error) {

@@ -141,6 +141,20 @@
 .listing-page .main-search input{font-size:13px}
 .listing-page .search-row{height:56px}.listing-page .row-location{font-size:10px}
 .listing-page .trash-row{padding:0 10px}.listing-page .trash-expiry{font-size:11px;background:transparent}
+@media(max-width:720px){
+  .listing-page .trash-row{
+    height:auto;
+    min-height:62px;
+    padding-block:7px;
+    grid-template-columns:minmax(0,1fr) auto;
+    grid-template-areas:"item actions" "expiry actions";
+    row-gap:2px;
+  }
+  .listing-page .trash-row .row-primary{grid-area:item}
+  .listing-page .trash-row .trash-expiry{grid-area:expiry;padding:0 0 0 29px}
+  .listing-page .trash-row .row-actions{grid-area:actions;opacity:1}
+  .listing-page .trash-row .row-actions .icon-button{width:40px;height:40px}
+}
 .listing-page .empty-state{min-height:250px}.listing-page .empty-icon{width:44px;height:44px;border-radius:10px}
 .listing-page .empty-state h3{font-size:15px;font-weight:400}.listing-page .empty-state p{font-size:12px}
 .listing-page .pagination{font-size:12px}.listing-page .pagination button{width:28px;height:28px;border-radius:5px}

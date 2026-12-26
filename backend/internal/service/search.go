@@ -20,6 +20,7 @@ type SearchRepository interface {
 		limit int,
 		sortField string,
 		sortOrder string,
+		filters model.SearchFilters,
 	) ([]model.ContentItem, int64, error)
 }
 
@@ -32,6 +33,7 @@ func NewSearchService(search SearchRepository) *SearchService {
 }
 
 type SearchInput struct {
+	Filters   model.SearchFilters
 	UserID    uint64
 	Query     string
 	Kind      string
@@ -58,7 +60,10 @@ func (s *SearchService) Search(ctx context.Context, input SearchInput) (*SearchO
 		return nil, ErrFolderUserNotFound
 	}
 	input.Query = strings.TrimSpace(input.Query)
-	if input.Query == "" || len([]rune(input.Query)) > 255 {
+	f := input.Filters
+	if (input.Query == "" && f.FolderID == 0 && f.ModifiedFrom == nil && f.ModifiedBefore == nil) ||
+		len([]rune(input.Query)) > 255 ||
+		(f.ModifiedFrom != nil && f.ModifiedBefore != nil && !f.ModifiedFrom.Before(*f.ModifiedBefore)) {
 		return nil, ErrInvalidSearchQuery
 	}
 	if input.Kind == "" {
@@ -86,7 +91,7 @@ func (s *SearchService) Search(ctx context.Context, input SearchInput) (*SearchO
 
 	offset := (input.Page - 1) * input.PageSize
 	results, total, err := s.search.Search(
-		ctx, input.UserID, input.Query, input.Kind, offset, input.PageSize, input.SortField, input.SortOrder,
+		ctx, input.UserID, input.Query, input.Kind, offset, input.PageSize, input.SortField, input.SortOrder, input.Filters,
 	)
 	if err != nil {
 		return nil, err

@@ -18,7 +18,7 @@ var (
 type TrashRepository interface {
 	ListTrash(ctx context.Context, userID uint64, offset int, limit int) ([]model.TrashEntry, int64, error)
 	ListExpiredTrashEntries(ctx context.Context, now time.Time, limit int) ([]model.TrashEntry, error)
-	RestoreTrash(ctx context.Context, userID uint64, trashID uint64) error
+	RestoreTrash(ctx context.Context, userID uint64, trashID uint64) (model.TrashRestoreDestination, error)
 	PermanentlyDeleteTrash(ctx context.Context, userID uint64, trashID uint64) ([]string, error)
 }
 
@@ -100,23 +100,23 @@ func (s *TrashService) ListTrash(ctx context.Context, userID uint64, page int, p
 	return &ListTrashOutput{Items: items, Page: page, PageSize: pageSize, Total: total, TotalPages: totalPages}, nil
 }
 
-func (s *TrashService) RestoreTrash(ctx context.Context, userID uint64, trashID uint64) error {
+func (s *TrashService) RestoreTrash(ctx context.Context, userID uint64, trashID uint64) (model.TrashRestoreDestination, error) {
 	if userID == 0 {
-		return ErrFolderUserNotFound
+		return model.TrashRestoreDestination{}, ErrFolderUserNotFound
 	}
 	if trashID == 0 {
-		return ErrTrashNotFound
+		return model.TrashRestoreDestination{}, ErrTrashNotFound
 	}
-	err := s.trash.RestoreTrash(ctx, userID, trashID)
+	destination, err := s.trash.RestoreTrash(ctx, userID, trashID)
 	switch {
 	case errors.Is(err, repository.ErrUserNotFound):
-		return ErrFolderUserNotFound
+		return model.TrashRestoreDestination{}, ErrFolderUserNotFound
 	case errors.Is(err, repository.ErrTrashNotFound):
-		return ErrTrashNotFound
+		return model.TrashRestoreDestination{}, ErrTrashNotFound
 	case errors.Is(err, repository.ErrTrashRestoreConflict):
-		return ErrTrashRestoreConflict
+		return model.TrashRestoreDestination{}, ErrTrashRestoreConflict
 	default:
-		return err
+		return destination, err
 	}
 }
 

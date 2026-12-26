@@ -152,6 +152,10 @@ export default function App() {
   const setQuery = useWorkspaceStore(state => state.setQuery);
   const sort = useWorkspaceStore(state => state.sort);
   const setSort = useWorkspaceStore(state => state.setSort);
+  const [searchDirectory, setSearchDirectory] = useState<number | null>(null);
+  const [searchDates, setSearchDates] = useState({ from: '', through: '' });
+  const [searchPickerOpen, setSearchPickerOpen] = useState(false);
+  const hasSearch = !!(query.trim() || searchDirectory != null || searchDates.from || searchDates.through);
   const searchKind = useWorkspaceStore(state => state.searchKind);
   const setSearchKind = useWorkspaceStore(state => state.setSearchKind);
   const tabs = useWorkspaceStore(state => state.tabs);
@@ -179,6 +183,7 @@ export default function App() {
   const uploadRef = useRef<HTMLInputElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const noticeTimer = useRef<number | undefined>(undefined);
+  const [noticeFolderId, setNoticeFolderId] = useState<number | null>(null);
   const folderRequestRef = useRef(0);
   const treeRequestsRef = useRef(new Map<number, number>());
   const sessionGenerationRef = useRef(0);
@@ -250,11 +255,18 @@ export default function App() {
     return () => window.removeEventListener('keydown', closeOnEscape);
   }, [rightOpen, setRightOpen]);
 
-  const toast = useCallback((message: string) => {
-    setNotice(message);
+  const dismissNotice = useCallback(() => {
     window.clearTimeout(noticeTimer.current);
-    noticeTimer.current = window.setTimeout(() => setNotice(''), 3500);
-  }, []);
+    setNotice('');
+    setNoticeFolderId(null);
+  }, [setNotice]);
+
+  const toast = useCallback((message: string, folderId: number | null = null) => {
+    window.clearTimeout(noticeTimer.current);
+    setNotice(message);
+    setNoticeFolderId(folderId);
+    if (folderId == null) noticeTimer.current = window.setTimeout(dismissNotice, 3500);
+  }, [dismissNotice, setNotice]);
 
   const clearSession = useCallback(() => {
     resizeCleanupRef.current?.();
@@ -296,10 +308,12 @@ export default function App() {
     setInlineEdit(null);
     setMoveDialogItems(null);
     useWorkspaceStore.getState().resetNavigation();
+    setSearchDirectory(null);
+    setSearchDates({ from: '', through: '' });
+    setSearchPickerOpen(false);
     useWorkspaceStore.getState().resetPreview();
-    window.clearTimeout(noticeTimer.current);
-    setNotice('');
-  }, [discardDrafts]);
+    dismissNotice();
+  }, [discardDrafts, dismissNotice]);
 
   const handleError = useCallback((cause: unknown) => {
     if (cause instanceof ApiError && cause.status === 401) {
@@ -426,12 +440,28 @@ export default function App() {
     return () => { cancelled = true; };
   }, [token, handleError, loadFolder, bootRetry]);
 
+  const fromDate = searchDates.from ? new Date(searchDates.from + 'T00:00:00') : undefined;
+  const throughDate = searchDates.through ? new Date(searchDates.through + 'T00:00:00') : undefined;
+  const invalidSearchDates = (fromDate != null && !Number.isFinite(fromDate.getTime()))
+    || (throughDate != null && !Number.isFinite(throughDate.getTime()))
+    || (fromDate != null && throughDate != null && fromDate > throughDate);
+  const fetchSearch = useCallback(async () => {
+    const from = searchDates.from ? new Date(searchDates.from + 'T00:00:00') : undefined;
+    const before = searchDates.through ? new Date(searchDates.through + 'T00:00:00') : undefined;
+    if (before) before.setDate(before.getDate() + 1);
+    return api.search(query.trim(), page, {
+      kind: searchKind, sort: sort.field, order: sort.order,
+      folderId: searchDirectory ?? undefined,
+      modifiedFrom: from?.toISOString(), modifiedBefore: before?.toISOString(),
+    });
+  }, [query, page, searchKind, sort.field, sort.order, searchDirectory, searchDates]);
+
   useEffect(() => {
     if (!token || section === 'files') return;
     setListError(previous => previous?.section === section ? null : previous);
     if (section === 'search') setSearchPage(null);
     else setTrashPage(null);
-    if (section === 'search' && !query.trim()) {
+    if (section === 'search' && (!hasSearch || invalidSearchDates)) {
       setLoadingSection(current => current === 'search' ? null : current);
       return;
     }
@@ -439,7 +469,7 @@ export default function App() {
     setLoadingSection(section);
     const timer = window.setTimeout(() => {
       const job = section === 'search'
-        ? api.search(query.trim(), page, { kind: searchKind, sort: sort.field, order: sort.order })
+        ? fetchSearch()
         : api.trash(page);
       job.then(result => {
         if (cancelled) return;
@@ -454,7 +484,7 @@ export default function App() {
       });
     }, section === 'search' ? 250 : 0);
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [token, section, query, page, searchKind, sort.field, sort.order, handleError, listRetry]);
+  }, [token, section, page, hasSearch, invalidSearchDates, fetchSearch, handleError, listRetry]);
 
   useEffect(() => {
     if (!fileDragActive) return;
@@ -524,9 +554,9 @@ export default function App() {
         throw cause;
       }
     }
-    if (section === 'search' && query.trim()) {
+    if (section === 'search' && hasSearch && !invalidSearchDates) {
       try {
-        setSearchPage(await api.search(query.trim(), page, { kind: searchKind, sort: sort.field, order: sort.order }));
+        setSearchPage(await fetchSearch());
         setListError(previous => previous?.section === 'search' ? null : previous);
       } catch (cause) {
         setSearchPage(null);
@@ -535,7 +565,7 @@ export default function App() {
       }
     }
     setQuota(await api.quota());
-  }, [activeFolderId, loadFolder, section, page, query, searchKind, sort.field, sort.order]);
+  }, [activeFolderId, loadFolder, section, page, hasSearch, invalidSearchDates, fetchSearch, sort.field, sort.order]);
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
 
@@ -545,6 +575,33 @@ export default function App() {
     try { await action(); await refresh(); toast(success); return true; }
     catch (cause) { handleError(cause); return false; }
     finally { setBusy(false); }
+  }
+
+  function resetSearchPage() {
+    setSearchPage(null);
+    setPage(1);
+    setSelectedItems([]);
+    setInlineEdit(null);
+  }
+
+  async function restoreTrashItem(id: number) {
+    setBusy(true);
+    setError('');
+    try {
+      const target = await api.restore(id);
+      const message = !target?.folder_id ? '已恢复'
+        : target.used_root_fallback ? '原文件夹不可用，已恢复到我的空间（根目录）'
+        : target.is_root ? '已恢复到我的空间（根目录）'
+        : `已恢复到原文件夹「${target.folder_name}」`;
+      toast(message, target?.folder_id ?? null);
+      if (target?.folder_id) void loadChildren(target.folder_id).catch(() => undefined);
+      if (page > 1 && trashPage?.items.length === 1) setPage(page - 1);
+      else setListRetry(value => value + 1);
+    } catch (cause) {
+      handleError(cause);
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function authenticate(event: FormEvent) {
@@ -574,9 +631,9 @@ export default function App() {
     setError('');
   }
 
-  function selectFolder(id: number) {
-    setManagingFiles(id === rootId);
-    if (id === rootId) setMobileExplorerOpen(false);
+  function selectFolder(id: number, showContents = id === rootId) {
+    setManagingFiles(showContents);
+    if (showContents) setMobileExplorerOpen(false);
     setSection('files');
     setPage(1);
     setActiveFolderId(id);
@@ -734,19 +791,25 @@ export default function App() {
     reloadPreview();
   }
 
-  async function restoreCurrentVersion(versionId: number): Promise<boolean> {
+  async function restoreCurrentVersion(versionId: number, versionTime: string): Promise<boolean> {
     if (!currentFile) return false;
     const draft = markdownDrafts[currentFile.id];
     if (draft?.state === 'saving') {
       setError('文件仍在保存中，请稍候再恢复历史版本。');
       return false;
     }
-    if (draftHasUnsavedChanges(draft) && !window.confirm('恢复历史版本会放弃当前未保存的草稿，是否继续？')) return false;
     const expectedSHA256 = draft?.expectedSHA256 || currentFile.sha256;
     if (!expectedSHA256) {
       setError('当前文件版本信息缺失，请重新加载后再试。');
       return false;
     }
+    const confirmation = [
+      `将「${currentFile.name}」恢复到 ${versionTime} 的内容？`,
+      '服务器上当前已保存的内容会保留在版本历史中。',
+    ];
+    if (draftHasUnsavedChanges(draft)) confirmation.push('此浏览器中未保存的草稿会被放弃。');
+    if (!window.confirm(confirmation.join('\n'))) return false;
+
     setBusy(true);
     setError('');
     try {
@@ -924,10 +987,14 @@ export default function App() {
 
   function changeSearchKind(kind: SearchKind) {
     setSearchKind(kind);
-    setPage(1);
-    setSearchPage(null);
-    setSelectedItems([]);
-    setInlineEdit(null);
+    resetSearchPage();
+  }
+
+  function clearSearchFilters() {
+    setSearchKind('all');
+    setSearchDirectory(null);
+    setSearchDates({ from: '', through: '' });
+    resetSearchPage();
   }
 
   function startCreate(kind: 'folder' | 'note') {
@@ -1367,8 +1434,15 @@ export default function App() {
           : <FileList section={section} heading={heading} loading={loadingSection === section} loadError={listError?.section === section ? listError.message : null} busy={busy} uploading={uploadProgress?.status === 'uploading'} query={query} searchRef={searchRef} onRetry={retryList}
               page={page} currentPage={currentPage} items={visibleItems}
               sortField={sort.field} sortOrder={sort.order} searchKind={searchKind}
+              hasSearch={hasSearch} invalidSearchDates={invalidSearchDates} searchDates={searchDates}
+              searchDirectoryName={searchDirectory == null ? null : searchDirectory === rootId ? '我的空间' : folders[searchDirectory]?.name ?? '所选文件夹'}
+              onChooseSearchDirectory={() => setSearchPickerOpen(true)}
+              onClearSearchDirectory={() => { setSearchDirectory(null); resetSearchPage(); }}
+              onClearSearchDates={() => { setSearchDates({ from: '', through: '' }); resetSearchPage(); }}
+              onClearSearchFilters={clearSearchFilters}
+              onSearchDateChange={(field, value) => { setSearchDates(dates => ({ ...dates, [field]: value })); resetSearchPage(); }}
               selectedKeys={selectedKeys} inlineEdit={inlineEdit}
-              onQueryChange={value => { setQuery(value); setSearchPage(null); setPage(1); setSelectedItems([]); setInlineEdit(null); }}
+              onQueryChange={value => { setQuery(value); resetSearchPage(); }}
               onRefresh={() => { if (activeFolderId != null) void loadFolder(activeFolderId, page, sort.field, sort.order); }}
               onSortChange={changeSort} onSearchKindChange={changeSearchKind}
               onSelectionChange={updateSelection} onStartCreate={startCreate} onStartCreateInside={startCreateInside}
@@ -1377,7 +1451,7 @@ export default function App() {
               onChooseUploadTarget={chooseUploadTarget} onUploadFilesToFolder={(files, folderId) => void uploadFiles(files, folderId)}
               onOpen={openFile} searchPaths={searchPaths} onLocateFolder={selectFolder} onDownload={item => void download(item)} onRequestMove={requestMove}
               onMoveItems={(items, destinationId) => void moveItems(items, destinationId)} onRemoveItems={items => void removeItems(items)}
-              onRestore={item => void runAction(() => api.restore(item.id), '已恢复')}
+              onRestore={item => void restoreTrashItem(item.id)}
               onPermanentlyDelete={item => { if (window.confirm(`永久删除「${item.name}」？此操作无法撤销。`)) void runAction(() => api.permanentlyDelete(item.id), '已永久删除'); }}
               onPageChange={next => { setPage(next); setSelectedItems([]); setInlineEdit(null); if (section === 'files' && activeFolderId != null) void loadFolder(activeFolderId, next, sort.field, sort.order); }} />}
       </main>
@@ -1387,7 +1461,18 @@ export default function App() {
     </div>
     <input ref={uploadRef} className="sr-only" type="file" multiple onChange={event => void importFiles(event)} />
     {uploadProgress && <UploadStatus progress={uploadProgress} onCancel={() => uploadAbortRef.current?.abort()} onClose={() => setUploadProgress(current => current?.status === 'uploading' ? current : null)} onLocate={folderId => { selectFolder(folderId); setUploadProgress(null); }} onRetry={(files, folderId) => void uploadFiles(files, folderId, uploadProgress.failures.filter(failure => !files.includes(failure.file)))} />}
-    {notice && <div className="toast" role="status"><Icon name="check" size={16} />{notice}</div>}
+    {notice && <div className={`toast ${noticeFolderId == null ? '' : 'toast-with-action'}`}>
+      <Icon name="check" size={16} />
+      <span className="toast-message" role="status">{notice}</span>
+      {noticeFolderId != null && <div className="toast-actions">
+        <button type="button" onClick={() => { selectFolder(noticeFolderId, true); dismissNotice(); }}>打开所在文件夹</button>
+        <Button icon="close" label="关闭恢复提示" onClick={dismissNotice} />
+      </div>}
+    </div>}
+    {searchPickerOpen && section === 'search' && rootId != null && <MoveDialog mode="search" items={[]} rootId={rootId} folders={folders} children={children}
+      onLoadChildren={async folderId => { try { await loadChildren(folderId); } catch (cause) { handleError(cause); } }}
+      onConfirm={async folderId => { setSearchDirectory(folderId); resetSearchPage(); return true; }}
+      onClose={() => setSearchPickerOpen(false)} />}
     {moveDialogItems && rootId != null && <MoveDialog items={moveDialogItems} rootId={rootId} folders={folders} children={children}
       onLoadChildren={async folderId => { try { await loadChildren(folderId); } catch (cause) { handleError(cause); } }} onConfirm={destinationId => moveItems(moveDialogItems, destinationId)}
       onClose={() => setMoveDialogItems(null)} />}

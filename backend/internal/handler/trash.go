@@ -97,7 +97,7 @@ func (h *TrashHandler) ListTrash(c *gin.Context) {
 // @Tags 回收站
 // @Security BearerAuth
 // @Param id path int true "回收站条目 ID"
-// @Success 204 "恢复成功"
+// @Success 200 {object} model.TrashRestoreDestination "恢复成功及实际目标目录"
 // @Failure 400 {object} app.ErrorResponse "ID 不合法"
 // @Failure 401 {object} app.ErrorResponse "未提供有效的身份凭证"
 // @Failure 404 {object} app.ErrorResponse "回收站条目不存在"
@@ -113,7 +113,7 @@ func (h *TrashHandler) RestoreTrash(c *gin.Context) {
 	if !ok {
 		return
 	}
-	err := h.trash.RestoreTrash(c.Request.Context(), userID, trashID)
+	destination, err := h.trash.RestoreTrash(c.Request.Context(), userID, trashID)
 	switch {
 	case errors.Is(err, service.ErrTrashNotFound):
 		app.NewResponse(c).ToErrorResponse(errcode.ErrTrashNotFound)
@@ -123,7 +123,7 @@ func (h *TrashHandler) RestoreTrash(c *gin.Context) {
 		h.baselogger.WithContext(c.Request.Context()).Errorf("restore trash failed: %v", err)
 		app.NewResponse(c).ToErrorResponse(errcode.ErrTrashOperationFailed)
 	default:
-		c.Status(http.StatusNoContent)
+		app.NewResponse(c).ToResponse(destination)
 	}
 }
 

@@ -362,6 +362,17 @@ info:
   description: Disk 后端服务接口文档，提供用户认证和文件存储能力。
   title: Disk 存储服务 API
   version: "1.0"
+  model.TrashRestoreDestination:
+    properties:
+      folder_id:
+        type: integer
+      folder_name:
+        type: string
+      is_root:
+        type: boolean
+      used_root_fallback:
+        type: boolean
+    type: object
 paths:
   /api/files:
     post:
@@ -1044,10 +1055,21 @@ paths:
     get:
       description: 按名称搜索当前用户的文件和非根目录，支持类型筛选、分页和排序。
       parameters:
-      - description: 搜索关键字
+      - description: 搜索关键字，设置目录或修改时间筛选时可省略
         in: query
         name: q
-        required: true
+        type: string
+      - description: 搜索指定目录及其子目录
+        in: query
+        name: folder_id
+        type: integer
+      - description: 修改时间起点，含边界，RFC3339
+        in: query
+        name: modified_from
+        type: string
+      - description: 修改时间终点，不含边界，RFC3339
+        in: query
+        name: modified_before
         type: string
       - description: 类型：all、folder、file，默认 all
         in: query
@@ -1082,6 +1104,10 @@ paths:
             $ref: '#/definitions/app.ErrorResponse'
         "401":
           description: 未提供有效的身份凭证
+          schema:
+            $ref: '#/definitions/app.ErrorResponse'
+        "429":
+          description: 搜索请求过多
           schema:
             $ref: '#/definitions/app.ErrorResponse'
         "500":
@@ -1169,8 +1195,10 @@ paths:
         required: true
         type: integer
       responses:
-        "204":
-          description: 恢复成功
+        "200":
+          description: 恢复成功及实际目标目录
+          schema:
+            $ref: '#/definitions/model.TrashRestoreDestination'
         "400":
           description: ID 不合法
           schema:

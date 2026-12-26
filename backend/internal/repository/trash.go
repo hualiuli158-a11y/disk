@@ -161,8 +161,9 @@ func (r *TrashRepository) ListExpiredTrashEntries(ctx context.Context, now time.
 }
 
 // RestoreTrash 将回收站中的文件或文件夹恢复到原目录；原目录不存在时恢复到根目录。
-func (r *TrashRepository) RestoreTrash(ctx context.Context, userID uint64, trashID uint64) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+func (r *TrashRepository) RestoreTrash(ctx context.Context, userID uint64, trashID uint64) (model.TrashRestoreDestination, error) {
+	var destination model.TrashRestoreDestination
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := lockMutationUser(tx, userID); err != nil {
 			return err
 		}
@@ -170,11 +171,12 @@ func (r *TrashRepository) RestoreTrash(ctx context.Context, userID uint64, trash
 		if err != nil {
 			return err
 		}
-		targetID, err := restoreTargetFolderID(tx, userID, entry.OriginalParentID)
+		target, err := restoreTargetFolder(tx, userID, entry.OriginalParentID)
 		if err != nil {
 			return err
 		}
 
+		targetID := target.ID
 		switch entry.ResourceType {
 		case model.TrashResourceFile:
 			var file model.File
@@ -231,8 +233,13 @@ func (r *TrashRepository) RestoreTrash(ctx context.Context, userID uint64, trash
 		if err := tx.Delete(entry).Error; err != nil {
 			return fmt.Errorf("delete restored trash entry %d: %w", entry.ID, err)
 		}
+		destination = model.TrashRestoreDestination{
+			FolderID: target.ID, FolderName: target.Name, IsRoot: target.ParentID == nil,
+			UsedRootFallback: entry.OriginalParentID == nil || *entry.OriginalParentID != target.ID,
+		}
 		return nil
 	})
+	return destination, err
 }
 
 // PermanentlyDeleteTrash 永久删除回收站资源，并返回不再被引用、需要从对象存储删除的存储键。
@@ -283,18 +290,18 @@ func (r *TrashRepository) PermanentlyDeleteTrash(ctx context.Context, userID uin
 				storageKeys = append(storageKeys, keys...)
 
 				// 仅迁移独立条目的外键。原位置仍记录在 trash_entries，恢复时按现有规则回退到根目录。
-				rootID, err := restoreTargetFolderID(tx, userID, nil)
+				root, err := restoreTargetFolder(tx, userID, nil)
 				if err != nil {
 					return err
 				}
 				if err := tx.Unscoped().Model(&model.File{}).
 					Where("user_id = ? AND folder_id IN ? AND trash_id <> ? AND deleted_at IS NOT NULL", userID, folderIDs, entry.ID).
-					UpdateColumn("folder_id", rootID).Error; err != nil {
+					UpdateColumn("folder_id", root.ID).Error; err != nil {
 					return err
 				}
 				if err := tx.Unscoped().Model(&model.Folder{}).
 					Where("user_id = ? AND parent_id IN ? AND trash_id <> ? AND deleted_at IS NOT NULL", userID, folderIDs, entry.ID).
-					UpdateColumn("parent_id", rootID).Error; err != nil {
+					UpdateColumn("parent_id", root.ID).Error; err != nil {
 					return err
 				}
 
@@ -381,21 +388,21 @@ func findTrashEntryForUpdate(tx *gorm.DB, userID uint64, trashID uint64) (*model
 	return &entry, nil
 }
 
-// restoreTargetFolderID 确定资源恢复目录，原父目录不存在时回退到用户根目录。
-func restoreTargetFolderID(tx *gorm.DB, userID uint64, originalParentID *uint64) (uint64, error) {
+// restoreTargetFolder 确定资源恢复目录，原父目录不存在时回退到用户根目录。
+func restoreTargetFolder(tx *gorm.DB, userID uint64, originalParentID *uint64) (model.Folder, error) {
 	if originalParentID != nil {
 		var folder model.Folder
-		if err := tx.Select("id").Where("id = ? AND user_id = ?", *originalParentID, userID).First(&folder).Error; err == nil {
-			return folder.ID, nil
+		if err := tx.Select("id", "name", "parent_id").Where("id = ? AND user_id = ?", *originalParentID, userID).First(&folder).Error; err == nil {
+			return folder, nil
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return 0, err
+			return model.Folder{}, err
 		}
 	}
 	var root model.Folder
-	if err := tx.Select("id").Where("user_id = ? AND parent_id IS NULL", userID).First(&root).Error; err != nil {
-		return 0, fmt.Errorf("find root folder for restore: %w", err)
+	if err := tx.Select("id", "name", "parent_id").Where("user_id = ? AND parent_id IS NULL", userID).First(&root).Error; err != nil {
+		return model.Folder{}, fmt.Errorf("find root folder for restore: %w", err)
 	}
-	return root.ID, nil
+	return root, nil
 }
 
 // activeFileNameExists 判断目标目录中是否存在同名的未删除文件。

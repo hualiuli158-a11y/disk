@@ -38,10 +38,10 @@ func (f *handlerTrashRepository) ListExpiredTrashEntries(context.Context, time.T
 	return []model.TrashEntry{}, nil
 }
 
-func (f *handlerTrashRepository) RestoreTrash(_ context.Context, userID uint64, trashID uint64) error {
+func (f *handlerTrashRepository) RestoreTrash(_ context.Context, userID uint64, trashID uint64) (model.TrashRestoreDestination, error) {
 	f.receivedUser = userID
 	f.receivedTrash = trashID
-	return f.restoreErr
+	return model.TrashRestoreDestination{FolderID: 7, FolderName: "docs"}, f.restoreErr
 }
 
 func (f *handlerTrashRepository) PermanentlyDeleteTrash(_ context.Context, userID uint64, trashID uint64) ([]string, error) {
@@ -138,7 +138,7 @@ func TestRestoreTrashHandler(t *testing.T) {
 		wantStatus int
 		wantCode   int
 	}{
-		{name: "success", wantStatus: http.StatusNoContent},
+		{name: "success", wantStatus: http.StatusOK},
 		{name: "not found", err: repository.ErrTrashNotFound, wantStatus: http.StatusNotFound, wantCode: 50001},
 		{name: "name conflict", err: repository.ErrTrashRestoreConflict, wantStatus: http.StatusConflict, wantCode: 50002},
 	}
@@ -153,6 +153,12 @@ func TestRestoreTrashHandler(t *testing.T) {
 			})
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/trash/7/restore", nil))
+			if tt.wantStatus == http.StatusOK {
+				var destination model.TrashRestoreDestination
+				if err := json.Unmarshal(response.Body.Bytes(), &destination); err != nil || destination.FolderID != 7 || destination.FolderName != "docs" {
+					t.Fatalf("invalid destination: %s, %v", response.Body.Bytes(), err)
+				}
+			}
 			if response.Code != tt.wantStatus {
 				t.Fatalf("HTTP status = %d, want %d", response.Code, tt.wantStatus)
 			}

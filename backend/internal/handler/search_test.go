@@ -28,6 +28,7 @@ type handlerSearchRepository struct {
 	receivedLimit     int
 	receivedSortField string
 	receivedSortOrder string
+	receivedFilters   model.SearchFilters
 }
 
 func (f *handlerSearchRepository) Search(
@@ -39,8 +40,10 @@ func (f *handlerSearchRepository) Search(
 	limit int,
 	sortField string,
 	sortOrder string,
+	filters model.SearchFilters,
 ) ([]model.ContentItem, int64, error) {
 	f.receivedUserID = userID
+	f.receivedFilters = filters
 	f.receivedQuery = query
 	f.receivedKind = kind
 	f.receivedOffset = offset
@@ -166,5 +169,33 @@ func TestSearchHandler(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSearchFilters(t *testing.T) {
+	repo := &handlerSearchRepository{}
+	handler := NewSearchHandler(service.NewSearchService(repo), logger.NewLogger(io.Discard))
+	router := gin.New()
+	router.GET("/api/search", func(c *gin.Context) {
+		c.Set("user_id", uint64(42))
+		handler.Search(c)
+	})
+	get := func(query string) int {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/search?"+query, nil))
+		return recorder.Code
+	}
+	if status := get("folder_id=7&modified_from=2026-12-02T08:00:00%2B08:00&modified_before=2026-12-03T00:00:00Z"); status != 200 {
+		t.Fatalf("scoped search: %d", status)
+	}
+	from := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	if f := repo.receivedFilters; f.FolderID != 7 || f.ModifiedFrom == nil || !f.ModifiedFrom.Equal(from) || f.ModifiedBefore == nil {
+		t.Fatalf("wrong filters: %+v", f)
+	}
+	for _, query := range []string{"folder_id=0", "folder_id=-3", "modified_from=2026-12-02", "modified_from=2026-12-03T00:00:00Z&modified_before=2026-12-02T00:00:00Z"} {
+		if status := get(query); status != 400 {
+			t.Fatalf("%s: %d", query, status)
+		}
 	}
 }

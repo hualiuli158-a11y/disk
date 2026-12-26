@@ -53,7 +53,7 @@ func TestFolderContentsMySQLProjection(t *testing.T) {
 		t.Fatalf("unexpected folder contents: parent=%+v, total=%d, items=%+v", parent, total, contents)
 	}
 
-	items, count, err := NewSearchRepository(tx).Search(ctx, user.ID, "My documents", "all", 0, 100, "name", "asc")
+	items, count, err := NewSearchRepository(tx).Search(ctx, user.ID, "My documents", "all", 0, 100, "name", "asc", model.SearchFilters{})
 	if err != nil {
 		t.Fatalf("search files and folders: %v", err)
 	}

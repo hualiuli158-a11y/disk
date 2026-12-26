@@ -48,6 +48,13 @@ export interface TrashItem {
   expires_at: string;
 }
 
+export interface TrashRestoreDestination {
+  folder_id: number;
+  folder_name: string;
+  is_root: boolean;
+  used_root_fallback: boolean;
+}
+
 export type ContentSortField = 'name' | 'size' | 'created_at' | 'updated_at';
 export type SortOrder = 'asc' | 'desc';
 export type SearchKind = 'all' | 'file' | 'folder';
@@ -59,6 +66,9 @@ export interface ContentQuery {
 
 export interface SearchQuery extends ContentQuery {
   kind?: SearchKind;
+  folderId?: number;
+  modifiedFrom?: string;
+  modifiedBefore?: string;
 }
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
@@ -299,6 +309,9 @@ const backendApi = {
       sort: options.sort || 'name',
       order: options.order || 'asc',
     });
+    if (options.folderId != null) params.set('folder_id', String(options.folderId));
+    if (options.modifiedFrom) params.set('modified_from', options.modifiedFrom);
+    if (options.modifiedBefore) params.set('modified_before', options.modifiedBefore);
     return request<Page<ContentItem>>(`/api/search?${params.toString()}`);
   },
   trash: (page = 1) => request<Page<TrashItem>>(`/api/trash?page=${page}&page_size=100`),
@@ -349,7 +362,7 @@ const backendApi = {
     method: 'POST',
     headers: { 'If-Match': `"${expectedSHA256}"` },
   }),
-  restore: (id: number) => request<void>(`/api/trash/${id}/restore`, { method: 'POST' }),
+  restore: (id: number) => request<TrashRestoreDestination | undefined>(`/api/trash/${id}/restore`, { method: 'POST' }),
   permanentlyDelete: (id: number) => request<void>(`/api/trash/${id}`, { method: 'DELETE' }),
 };
 

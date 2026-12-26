@@ -412,7 +412,7 @@ button:focus-visible,input:focus-visible{outline:2px solid rgba(96,127,110,.5);o
   .selection-bar{align-items:flex-start;flex-direction:column;padding:10px 12px}
   .selection-bar>div{width:100%;justify-content:flex-end;flex-wrap:wrap}
   .trash-row{grid-template-columns:minmax(0,1fr) auto}
-  .trash-expiry{display:none}
+  .trash-row .trash-expiry{white-space:normal}
   .context-menu{min-width:180px}
 }
 

@@ -19,7 +19,7 @@ function formatVersionTime(value: string): string {
 export default function FileHistoryPanel({ file, onClose, onRestore }: {
   file: ContentItem;
   onClose: () => void;
-  onRestore: (versionId: number) => Promise<boolean>;
+  onRestore: (versionId: number, versionTime: string) => Promise<boolean>;
 }) {
   const [versions, setVersions] = useState<FileVersion[]>([]);
   const [loading, setLoading] = useState(true);
@@ -59,11 +59,11 @@ export default function FileHistoryPanel({ file, onClose, onRestore }: {
   }
 
   async function restoreVersion(version: FileVersion) {
-    if (version.current || !window.confirm(`将「${file.name}」恢复到 ${formatVersionTime(version.created_at)} 的内容？当前未创建快照的内容会被覆盖；已有历史快照会保留。`)) return;
+    if (version.current) return;
     setBusyId(version.id);
     setError('');
     try {
-      if (await onRestore(version.id)) await load();
+      if (await onRestore(version.id, formatVersionTime(version.created_at))) await load();
     } finally { setBusyId(null); }
   }
 
